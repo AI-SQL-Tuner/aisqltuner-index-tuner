@@ -7,7 +7,7 @@ To upgrade, run the new [aisqltuner-index-tuner.sql](aisqltuner-index-tuner.sql)
 where the tool is installed. It adds new columns with `ALTER TABLE`, so earlier runs and
 recommendations are kept, and it replaces the procedures and functions.
 
-## 1.2.0 (unreleased)
+## 1.2.0 (2026-11-30)
 
 ### Added
 
