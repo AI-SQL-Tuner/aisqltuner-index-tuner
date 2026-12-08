@@ -44,7 +44,7 @@ BEGIN
                                                      CONSTRAINT CK_AIIndexTuner_Config_Poll CHECK (PollIntervalSec BETWEEN 1 AND 59),
         -- Ask the model for schema-constrained JSON. Turn off for models that reject it.
         UseStructuredOutput bit             NOT NULL CONSTRAINT DF_AIIndexTuner_Config_Structured DEFAULT (1),
-        -- Plan cache query text can contain literals. 0 leaves it out of the prompt.
+        -- 0 leaves query text and predicates out of the prompt. MaskLevel, added below, masks the values in them.
         IncludeQueryText    bit             NOT NULL CONSTRAINT DF_AIIndexTuner_Config_QueryText DEFAULT (1),
         -- Keep the collected data and the raw model response on each run, for troubleshooting.
         KeepRunDetail       bit             NOT NULL CONSTRAINT DF_AIIndexTuner_Config_Keep DEFAULT (1)
@@ -260,6 +260,16 @@ IF OBJECT_ID(N'AIIndexTuner.WorkloadSnapshot', N'U') IS NULL
         IoStallMs        bigint         NULL,
         Note             nvarchar(1000) NULL
     );
+GO
+
+/* What is masked in the collected data before it is sent (issue #76), apart from IncludeQueryText:
+   0 = nothing; 1 = literals: string and binary literals in query text and predicates; 2 = literals and
+   identities: also statistics histogram values, comments and server names. Numbers are not masked.
+   WITH VALUES gives existing installs the default too. */
+IF COL_LENGTH(N'AIIndexTuner.Config', N'MaskLevel') IS NULL
+    ALTER TABLE AIIndexTuner.Config ADD
+        MaskLevel tinyint NOT NULL CONSTRAINT DF_AIIndexTuner_Config_MaskLevel DEFAULT (1) WITH VALUES
+                                   CONSTRAINT CK_AIIndexTuner_Config_MaskLevel CHECK (MaskLevel IN (0, 1, 2));
 GO
 
 /* Step logging (issue #38): sp_AIIndexTuner @Logging, NULL = this default. On by default, since a
@@ -605,6 +615,288 @@ BEGIN
         SET @Text = REPLACE(@Text, N'  ', N' ');
     SET @Text = LTRIM(RTRIM(@Text));
     RETURN CASE WHEN LEN(@Text) > @MaxChars THEN LEFT(@Text, @MaxChars) + N'...' ELSE @Text END;
+END;
+GO
+
+/* Text with each server name in @Hosts, a JSON array of {"name", "token"}, replaced by its token, such
+   as <host2> for a linked server in a four-part name. Whole names only, in any case. */
+CREATE OR ALTER FUNCTION AIIndexTuner.fn_MaskHosts(@Text nvarchar(max), @Hosts nvarchar(max))
+RETURNS nvarchar(max)
+AS
+BEGIN
+    DECLARE @Name nvarchar(4000), @Token nvarchar(30), @NameLen int, @Found int, @Around nvarchar(2);
+    -- Longest first, so SQL01\PROD is replaced before SQL01.
+    DECLARE host_cur CURSOR LOCAL FAST_FORWARD FOR
+        SELECT UPPER(name COLLATE Latin1_General_100_BIN2), token
+        FROM OPENJSON(@Hosts) WITH (name nvarchar(4000), token nvarchar(30))
+        ORDER BY LEN(name) DESC, name;
+    OPEN host_cur;
+    FETCH NEXT FROM host_cur INTO @Name, @Token;
+    WHILE @@FETCH_STATUS = 0
+    BEGIN
+        SET @NameLen = DATALENGTH(@Name) / 2;
+        SET @Found = CHARINDEX(@Name COLLATE Latin1_General_100_BIN2, UPPER(@Text COLLATE Latin1_General_100_BIN2));
+        WHILE @Found > 0 AND @NameLen > 0
+        BEGIN
+            SET @Around = SUBSTRING((N' ' + @Text) COLLATE Latin1_General_100_BIN2, @Found, 1)
+                        + SUBSTRING((@Text + N' ') COLLATE Latin1_General_100_BIN2, @Found + @NameLen, 1);
+            -- Not part of a longer name, and not a token already there.
+            IF @Around COLLATE Latin1_General_100_BIN2 NOT LIKE N'%[A-Za-z0-9_@#$]%' AND @Around COLLATE Latin1_General_100_BIN2 <> N'<>'
+            BEGIN
+                SET @Text = STUFF(@Text COLLATE Latin1_General_100_BIN2, @Found, @NameLen, @Token);
+                SET @Found += DATALENGTH(@Token) / 2;
+            END;
+            ELSE
+                SET @Found += 1;
+            SET @Found = CHARINDEX(@Name COLLATE Latin1_General_100_BIN2, UPPER(@Text COLLATE Latin1_General_100_BIN2), @Found);
+        END;
+        FETCH NEXT FROM host_cur INTO @Name, @Token;
+    END;
+    CLOSE host_cur;
+    DEALLOCATE host_cur;
+    RETURN @Text;
+END;
+GO
+
+/* T-SQL text split into what is sent and the literals to mask (issue #76), in order of seq:
+     T  text to send: code, the quotes and N prefix of a string, its leading and trailing %, numbers
+     S  the content of a string literal, its quotes still doubled
+     B  a binary literal, 0x included
+   Numbers are text: without them the model cannot judge a range or recommend a filtered index.
+   @RemoveComments = 1 leaves comments out (MaskLevel 2). Otherwise they are kept, and quoted values in
+   them are S rows too; @InComment = 1 is for the function's own call on a comment, where an apostrophe
+   after a letter (don't) starts nothing.
+   @QuotedIdentifier = 1 says the text ran with QUOTED_IDENTIFIER ON. Otherwise "x" may be a string, so it
+   is taken as one. A literal cut off by a size limit runs to the end. Split the text before cleaning it:
+   fn_CleanText removes the line breaks that end -- comments. Positions are counted under a binary
+   collation, whatever the database's. */
+CREATE OR ALTER FUNCTION AIIndexTuner.fn_SplitLiterals(@Text nvarchar(max), @QuotedIdentifier bit, @RemoveComments bit, @InComment bit)
+RETURNS @Parts TABLE (seq int IDENTITY(1, 1) PRIMARY KEY, kind char(1) NOT NULL, part nvarchar(max) NOT NULL)
+AS
+BEGIN
+    DECLARE @Len int = DATALENGTH(@Text) / 2, @Pos int = 1, @Next int, @End int, @Found int, @Depth int, @Closed bit, @Close nchar(1),
+            @Out nvarchar(max) = N'', @Pair nvarchar(2), @Char nchar(1), @Before nvarchar(2), @Body nvarchar(max), @Lead bit, @Trail bit,
+            -- The characters that can start a literal, a quoted identifier or a comment.
+            @Starts nvarchar(20) = CASE WHEN @InComment = 1 THEN N'%[''0]%' ELSE N'%[-''"[/0]%' END;
+
+    WHILE @Pos <= @Len
+    BEGIN
+        SET @Next = PATINDEX(@Starts, SUBSTRING(@Text COLLATE Latin1_General_100_BIN2, @Pos, @Len) COLLATE Latin1_General_100_BIN2);
+        IF @Next = 0
+        BEGIN
+            SET @Out += SUBSTRING(@Text COLLATE Latin1_General_100_BIN2, @Pos, @Len);
+            BREAK;
+        END;
+        SET @Out += SUBSTRING(@Text COLLATE Latin1_General_100_BIN2, @Pos, @Next - 1);
+        SET @Pos += @Next - 1;
+        SET @Pair = SUBSTRING(@Text COLLATE Latin1_General_100_BIN2, @Pos, 2);
+        SET @Char = SUBSTRING(@Pair COLLATE Latin1_General_100_BIN2, 1, 1);
+        -- The two characters before this one, spaces at the start of the text.
+        SET @Before = SUBSTRING((N'  ' + @Text) COLLATE Latin1_General_100_BIN2, @Pos, 2);
+
+        IF @Char COLLATE Latin1_General_100_BIN2 IN (N'''', N'"', N'[')
+           AND NOT (@InComment = 1 AND @Before COLLATE Latin1_General_100_BIN2 LIKE N'%[A-Za-z0-9_]'
+                    AND @Before COLLATE Latin1_General_100_BIN2 NOT LIKE N'[^A-Za-z0-9_][Nn]')
+        BEGIN
+            -- To the closing character, where a doubled one stands for itself.
+            SELECT @Close = CASE WHEN @Char = N'[' THEN N']' ELSE @Char END, @End = @Pos + 1, @Closed = 0;
+            WHILE @Closed = 0
+            BEGIN
+                SET @Found = CHARINDEX(@Close COLLATE Latin1_General_100_BIN2, @Text COLLATE Latin1_General_100_BIN2, @End);
+                IF @Found = 0 BEGIN SET @End = @Len + 1; BREAK; END;
+                IF SUBSTRING(@Text COLLATE Latin1_General_100_BIN2, @Found + 1, 1) = @Close
+                    SET @End = @Found + 2;
+                ELSE
+                    SELECT @End = @Found, @Closed = 1;
+            END;
+
+            IF @Char = N'[' OR (@Char = N'"' AND @QuotedIdentifier = 1)
+                SET @Out += SUBSTRING(@Text COLLATE Latin1_General_100_BIN2, @Pos, @End - @Pos + 1);
+            ELSE
+            BEGIN
+                SET @Body = SUBSTRING(@Text COLLATE Latin1_General_100_BIN2, @Pos + 1, @End - @Pos - 1);
+                -- "it's" and 'it''s' are the same value, written as the second, so that it can be put back in single quotes.
+                IF @Char = N'"' SET @Body = REPLACE(REPLACE(@Body COLLATE Latin1_General_100_BIN2, N'""', N'"'), N'''', N'''''');
+                -- A leading % decides whether LIKE can seek, so the wildcards at the ends stay.
+                SET @Lead = CASE WHEN LEFT(@Body, 1) COLLATE Latin1_General_100_BIN2 = N'%' THEN 1 ELSE 0 END;
+                IF @Lead = 1 SET @Body = SUBSTRING(@Body COLLATE Latin1_General_100_BIN2, 2, @Len);
+                SET @Trail = CASE WHEN @Closed = 1 AND RIGHT(@Body, 1) COLLATE Latin1_General_100_BIN2 = N'%' THEN 1 ELSE 0 END;
+                IF @Trail = 1 SET @Body = SUBSTRING(@Body COLLATE Latin1_General_100_BIN2, 1, DATALENGTH(@Body) / 2 - 1);
+                SET @Out += N'''' + CASE WHEN @Lead = 1 THEN N'%' ELSE N'' END;
+                IF DATALENGTH(@Body) > 0
+                BEGIN
+                    INSERT @Parts (kind, part) VALUES ('T', @Out), ('S', @Body);
+                    SET @Out = N'';
+                END;
+                SET @Out += CASE WHEN @Trail = 1 THEN N'%' ELSE N'' END + N'''';
+            END;
+            SET @Pos = @End + 1;
+        END;
+        ELSE IF @InComment = 0 AND @Pair COLLATE Latin1_General_100_BIN2 IN (N'--', N'/*')
+        BEGIN
+            IF @Pair COLLATE Latin1_General_100_BIN2 = N'--'
+            BEGIN
+                -- To the line break, which is kept.
+                SET @Found = PATINDEX(N'%[' + NCHAR(13) + NCHAR(10) + N']%', SUBSTRING(@Text COLLATE Latin1_General_100_BIN2, @Pos, @Len) COLLATE Latin1_General_100_BIN2);
+                SET @End = CASE WHEN @Found = 0 THEN @Len + 1 ELSE @Pos + @Found - 1 END;
+            END;
+            ELSE
+            BEGIN
+                -- To the matching end: block comments nest.
+                SELECT @End = @Pos + 2, @Depth = 1;
+                WHILE @Depth > 0 AND @End <= @Len
+                BEGIN
+                    SET @Found = CHARINDEX(N'*/' COLLATE Latin1_General_100_BIN2, @Text COLLATE Latin1_General_100_BIN2, @End);
+                    SET @Next = CHARINDEX(N'/*' COLLATE Latin1_General_100_BIN2, @Text COLLATE Latin1_General_100_BIN2, @End);
+                    IF @Found = 0 SET @End = @Len + 1;
+                    ELSE IF @Next > 0 AND @Next < @Found SELECT @End = @Next + 2, @Depth += 1;
+                    ELSE SELECT @End = @Found + 2, @Depth -= 1;
+                END;
+            END;
+
+            IF @RemoveComments = 1
+                SET @Out += N' ';
+            ELSE
+            BEGIN
+                INSERT @Parts (kind, part) VALUES ('T', @Out);
+                SET @Out = N'';
+                -- An unclosed quote in a block comment must not take the end of the comment with it.
+                SET @Body = SUBSTRING(@Text COLLATE Latin1_General_100_BIN2, @Pos, @End - @Pos);
+                SET @Closed = CASE WHEN @Pair = N'/*' AND @Depth = 0 THEN 1 ELSE 0 END;
+                IF @Closed = 1 SET @Body = SUBSTRING(@Body COLLATE Latin1_General_100_BIN2, 1, DATALENGTH(@Body) / 2 - 2);
+                INSERT @Parts (kind, part) SELECT kind, part FROM AIIndexTuner.fn_SplitLiterals(@Body, 0, 0, 1) ORDER BY seq;
+                IF @Closed = 1 SET @Out = N'*/';
+            END;
+            SET @Pos = @End;
+        END;
+        ELSE IF @Pair COLLATE Latin1_General_100_BIN2 IN (N'0x', N'0X')
+                AND @Before COLLATE Latin1_General_100_BIN2 NOT LIKE N'%[A-Za-z0-9_@#$]' AND UNICODE(RIGHT(@Before, 1)) < 128   -- not inside a name
+        BEGIN
+            SET @Found = PATINDEX(N'%[^0-9A-Fa-f]%', SUBSTRING(@Text COLLATE Latin1_General_100_BIN2, @Pos + 2, @Len) COLLATE Latin1_General_100_BIN2);
+            SET @End = CASE WHEN @Found = 0 THEN @Len + 1 ELSE @Pos + 1 + @Found END;
+            INSERT @Parts (kind, part) VALUES ('T', @Out), ('B', SUBSTRING(@Text COLLATE Latin1_General_100_BIN2, @Pos, @End - @Pos));
+            SET @Out = N'';
+            SET @Pos = @End;
+        END;
+        ELSE
+        BEGIN
+            SET @Out += @Char;
+            SET @Pos += 1;
+        END;
+    END;
+
+    IF DATALENGTH(@Out) > 0 INSERT @Parts (kind, part) VALUES ('T', @Out);
+    RETURN;
+END;
+GO
+
+/* What the model is told about a masked value (issue #76): its type and length, never its content. A date
+   keeps its layout, with d for each digit, so that conversions can be judged. */
+CREATE OR ALTER FUNCTION AIIndexTuner.fn_DescribeLiteral(@Kind char(1), @Value nvarchar(max))
+RETURNS nvarchar(200)
+AS
+BEGIN
+    IF @Kind = 'B' RETURN CONCAT(N'binary, ', (DATALENGTH(@Value) / 2 - 1) / 2, N' bytes');
+    SET @Value = REPLACE(@Value COLLATE Latin1_General_100_BIN2, N'''''', N'''');
+    DECLARE @Chars nvarchar(40) = CONCAT(DATALENGTH(@Value) / 2, N' characters');
+    RETURN CASE
+        WHEN DATALENGTH(@Value) = 72 AND TRY_CONVERT(uniqueidentifier, @Value) IS NOT NULL THEN N'string, uniqueidentifier format'
+        WHEN @Value COLLATE Latin1_General_100_BIN2 NOT LIKE N'%[^0-9]%' THEN N'string of digits only, ' + @Chars
+        WHEN DATALENGTH(@Value) <= 80 AND @Value COLLATE Latin1_General_100_BIN2 LIKE N'%[0-9]%' AND @Value COLLATE Latin1_General_100_BIN2 NOT LIKE N'%[^-0-9/:. TZ+]%'
+            THEN N'string, date or time layout ' + TRANSLATE(@Value COLLATE Latin1_General_100_BIN2, N'0123456789', N'dddddddddd')
+        WHEN @Value COLLATE Latin1_General_100_BIN2 LIKE N'%[%_[]%' THEN N'string, ' + @Chars + N', with LIKE wildcard characters inside'
+        ELSE N'string, ' + @Chars END;
+END;
+GO
+
+/* Masks one property of each row in a JSON array of collected rows, before the array joins the payload
+   (issue #76), then shortens it as the unmasked text would be. The property holds the raw text.
+   Its first 4,000 characters are used; callers pass 4,001, so that longer text is known to be cut and
+   gets a "...". The row's QuotedIdentifier (see fn_SplitLiterals) is read and removed.
+   Each value becomes a token, #S1# for a string and #B2# for a binary value, the same one everywhere in
+   the payload, so the model still sees which queries use the same value. The tokens are kept in the
+   caller's #MaskMap. The values never leave the database: sp_AIIndexTuner puts them back in the answer. */
+CREATE OR ALTER PROCEDURE AIIndexTuner.usp_MaskRows
+    @Json      nvarchar(max) OUTPUT,
+    @Property  nvarchar(60),
+    @MaxChars  int,
+    @Clean     bit,            -- 1 = fn_CleanText, 0 = the first @MaxChars characters
+    @MaskLevel tinyint,
+    @Hosts     nvarchar(max)   -- for fn_MaskHosts, or NULL
+AS
+BEGIN
+    SET NOCOUNT ON;
+    IF @Json IS NULL RETURN;
+
+    CREATE TABLE #Rows (row_no int PRIMARY KEY, row_json nvarchar(max) COLLATE DATABASE_DEFAULT, txt nvarchar(max) COLLATE DATABASE_DEFAULT, qi bit, was_cut bit);
+    CREATE TABLE #Parts (row_no int, seq int, kind char(1) COLLATE DATABASE_DEFAULT, part nvarchar(max) COLLATE DATABASE_DEFAULT, value_hash binary(32), PRIMARY KEY (row_no, seq));
+
+    INSERT #Rows (row_no, row_json, txt, qi, was_cut)
+    SELECT CAST(r.[key] AS int), r.value, SUBSTRING(t.value COLLATE Latin1_General_100_BIN2, 1, 4000), CAST(JSON_VALUE(r.value, '$.QuotedIdentifier') AS bit),
+           CASE WHEN DATALENGTH(t.value) > 8000 THEN 1 ELSE 0 END
+    FROM OPENJSON(@Json) AS r
+    OUTER APPLY (SELECT p.value FROM OPENJSON(r.value) AS p WHERE p.[key] = @Property COLLATE Latin1_General_BIN2) AS t;
+
+    INSERT #Parts (row_no, seq, kind, part, value_hash)
+    SELECT r.row_no, p.seq, p.kind, p.part, CASE WHEN p.kind <> 'T' THEN HASHBYTES('SHA2_256', p.part) END
+    FROM #Rows AS r
+    CROSS APPLY AIIndexTuner.fn_SplitLiterals(r.txt, r.qi, CASE WHEN @MaskLevel = 2 THEN 1 ELSE 0 END, 0) AS p;
+
+    INSERT #MaskMap (kind, value_hash, value)
+    SELECT n.kind, n.value_hash, n.part
+    FROM (SELECT kind, value_hash, part, row_no, seq, ROW_NUMBER() OVER (PARTITION BY kind, value_hash ORDER BY row_no, seq) AS rn
+          FROM #Parts WHERE kind <> 'T') AS n
+    WHERE n.rn = 1 AND NOT EXISTS (SELECT 1 FROM #MaskMap AS m WHERE m.kind = n.kind AND m.value_hash = n.value_hash)
+    ORDER BY n.row_no, n.seq;
+
+    UPDATE r
+    SET txt = x.masked + CASE WHEN r.was_cut = 1 THEN N'...' ELSE N'' END
+    FROM #Rows AS r
+    CROSS APPLY (SELECT STRING_AGG(CASE WHEN p.kind = 'T' THEN p.part ELSE CAST(m.token AS nvarchar(max)) END, N'') WITHIN GROUP (ORDER BY p.seq) AS masked
+                 FROM #Parts AS p
+                 LEFT JOIN #MaskMap AS m ON m.kind = p.kind AND m.value_hash = p.value_hash
+                 WHERE p.row_no = r.row_no) AS x;
+    IF @Hosts IS NOT NULL UPDATE #Rows SET txt = AIIndexTuner.fn_MaskHosts(txt, @Hosts);
+    UPDATE #Rows SET txt = CASE WHEN @Clean = 1 THEN AIIndexTuner.fn_CleanText(txt, @MaxChars) ELSE LEFT(txt, @MaxChars) END;
+
+    SELECT @Json = N'[' + STRING_AGG(JSON_MODIFY(JSON_MODIFY(row_json, N'$.' + @Property, txt), '$.QuotedIdentifier', NULL), N',') WITHIN GROUP (ORDER BY row_no) + N']'
+    FROM #Rows;
+END;
+GO
+
+/* A model's answer with its tokens replaced by the values they stand for (issue #76). @MaskMap is the JSON
+   array of {"token", "value"} from usp_CollectData. The answer is JSON, so each value is escaped for it. */
+CREATE OR ALTER FUNCTION AIIndexTuner.fn_RestoreMasked(@Answer nvarchar(max), @MaskMap nvarchar(max))
+RETURNS nvarchar(max)
+AS
+BEGIN
+    DECLARE @Token nvarchar(30), @Value nvarchar(max);
+    DECLARE map_cur CURSOR LOCAL FAST_FORWARD FOR
+        SELECT token, value FROM OPENJSON(@MaskMap) WITH (token nvarchar(30), value nvarchar(max));
+    OPEN map_cur;
+    FETCH NEXT FROM map_cur INTO @Token, @Value;
+    WHILE @@FETCH_STATUS = 0
+    BEGIN
+        SET @Answer = REPLACE(@Answer COLLATE Latin1_General_100_BIN2, @Token, STRING_ESCAPE(@Value, 'json'));
+        FETCH NEXT FROM map_cur INTO @Token, @Value;
+    END;
+    CLOSE map_cur;
+    DEALLOCATE map_cur;
+    RETURN @Answer;
+END;
+GO
+
+/* Whether a Query Store query was compiled with QUOTED_IDENTIFIER ON: its module's setting, or for a
+   statement outside one, or a query variant, the session's (bit 64 of set_options). NULL when unknown. */
+CREATE OR ALTER FUNCTION AIIndexTuner.fn_QueryQuotedIdentifier(@QueryId bigint)
+RETURNS bit
+AS
+BEGIN
+    RETURN (SELECT COALESCE(m.uses_quoted_identifier, CAST(CAST(cs.set_options AS bigint) & 64 AS bit))
+            FROM sys.query_store_query AS q
+            LEFT JOIN sys.query_context_settings AS cs ON cs.context_settings_id = q.context_settings_id
+            LEFT JOIN sys.sql_modules AS m ON m.object_id = q.object_id
+            WHERE q.query_id = @QueryId);
 END;
 GO
 

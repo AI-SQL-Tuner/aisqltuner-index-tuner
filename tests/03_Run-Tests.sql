@@ -730,7 +730,9 @@ IF NOT EXISTS (SELECT 1 FROM sys.stats WHERE object_id = OBJECT_ID(N'dbo.Orders'
 IF NOT EXISTS (SELECT 1 FROM sys.stats WHERE object_id = OBJECT_ID(N'dbo.Orders') AND name = N'ST_T18_Status')
     CREATE STATISTICS ST_T18_Status ON dbo.Orders (Status) WITH FULLSCAN;
 DECLARE @Data nvarchar(max);
-EXEC AIIndexTuner.usp_CollectData @Data = @Data OUTPUT;
+-- Not masked, so that the value shows: 'Gift wrap' is also a literal in the INSERT that made the test data,
+-- so the default level would send a token for it. T42b tests masking.
+EXEC AIIndexTuner.usp_CollectData @MaskLevel = 0, @Data = @Data OUTPUT;
 DECLARE @Skew nvarchar(max) = SUBSTRING(@Data, CHARINDEX(N'=== SKEWED LOW-CARDINALITY COLUMNS ===', @Data),
                                         CHARINDEX(N'=== LARGE TABLES ===', @Data) - CHARINDEX(N'=== SKEWED LOW-CARDINALITY COLUMNS ===', @Data));
 IF @Skew NOT LIKE N'%"TableName":"\[dbo\].\[Orders\]","ColumnName":"Notes","ColumnType":"nvarchar(200)","HistogramRows":300000,%"ValueShares":"NULL: 90.00\%, Gift wrap: 10.00\%"%' ESCAPE N'\'
@@ -2316,6 +2318,229 @@ BEGIN
         THROW 50999, @T41Msg, 1;
     END;
     PRINT 'PASS T41: sp_AIIndexTuner_Impact compares workload snapshots per day and per execution, leaves out pairs across a restart or the change, warns of other runs'' index changes in the periods, records a snapshot with @Snapshot = 1, and checks its parameters';
+END;
+GO
+
+/* ----- T42: masked literals and identities, AIIndexTuner.Config.MaskLevel (issue #76) ----- */
+-- fn_SplitLiterals: what is masked is written between ~S and ~ or ~B and ~ here, the rest is sent.
+DECLARE @T42Cases TABLE (id int IDENTITY(1, 1), no_comments bit, qi bit, txt nvarchar(max), expected nvarchar(max));
+DECLARE @T42nl nchar(2) = NCHAR(13) + NCHAR(10), @T42Emoji nvarchar(2) = NCHAR(0xD83D) + NCHAR(0xDE00), @T42Problems nvarchar(max) = N'',
+        @T42Hosts nvarchar(max) = N'[{"name":"SRV1","token":"<host1>"},{"name":"SRV1\\PROD","token":"<host2>"},{"name":"host1","token":"<host3>"}]';
+INSERT @T42Cases (no_comments, qi, txt, expected) VALUES
+    -- Strings: plain, Unicode, escaped quotes, empty, and the wildcards that decide whether LIKE can seek.
+    (0, 1, N'a = ''x'' AND b=N''O''''Brien'' AND c = '''''''' AND d = ''''', N'a = ''~Sx~'' AND b=N''~SO''''Brien~'' AND c = ''~S''''~'' AND d = '''''),
+    (0, 1, N'a LIKE ''abc%'' OR a LIKE ''%abc'' OR a LIKE N''%abc%'' OR a LIKE ''%''', N'a LIKE ''~Sabc~%'' OR a LIKE ''%~Sabc~'' OR a LIKE N''%~Sabc~%'' OR a LIKE ''%'''),
+    (0, 1, N'a = ''-- no comment /*'' AND b = ''line' + @T42nl + N'two'' AND c = 1', N'a = ''~S-- no comment /*~'' AND b = ''~Sline' + @T42nl + N'two~'' AND c = 1'),
+    -- Numbers stay, and so do digits in names; binary literals are masked.
+    (0, 1, N'Table1.Col0x1F = 10.05 AND b > -3 AND c = 0xDEADbeef AND d=0X1 AND e = 0', N'Table1.Col0x1F = 10.05 AND b > -3 AND c = ~B0xDEADbeef~ AND d=~B0X1~ AND e = 0'),
+    -- Cut off partway through a literal.
+    (0, 1, N'a = 1 AND b = ''secr', N'a = 1 AND b = ''~Ssecr~'''), (0, 1, N'b = ''it''''', N'b = ''~Sit''''~'''), (0, 1, N'b = ''', N'b = '''''), (0, 1, N'b = 0xAB', N'b = ~B0xAB~'),
+    -- A quote inside a quoted identifier starts nothing.
+    (0, 1, N'[o''x]]y] = ''s'' AND "p''q""r" = ''s''', N'[o''x]]y] = ''~Ss~'' AND "p''q""r" = ''~Ss~'''),
+    -- Double quotes are strings unless QUOTED_IDENTIFIER is known to be ON. The value is kept as it is in single quotes.
+    (0, 0, N'a = "it''s ""s""" AND b = 1', N'a = ''~Sit''''s "s"~'' AND b = 1'), (0, NULL, N'a = "s"', N'a = ''~Ss~'''),
+    -- Comments are kept, with quoted values in them masked; an apostrophe in one does not shift what is a literal.
+    (0, 1, N'a = 1 -- don''t' + @T42nl + N'AND b = ''s''', N'a = 1 -- don''t' + @T42nl + N'AND b = ''~Ss~'''),
+    (0, 1, N'/* it''s /* nested */ b = N''s'' or 0xAB */ a = ''s'' /*x*/* 2', N'/* it''s /* nested */ b = N''~Ss~'' or ~B0xAB~ */ a = ''~Ss~'' /*x*/* 2'),
+    (0, 1, N'a - 1 / 2 /* cut ''s', N'a - 1 / 2 /* cut ''~Ss~'''),
+    (1, 1, N'a = 1 -- don''t' + @T42nl + N'AND b/* it''s */= ''s'' /* cut', N'a = 1  ' + @T42nl + N'AND b = ''~Ss~''  '),
+    -- Supplementary characters and characters with no weight in a linguistic collation.
+    (0, 1, @T42Emoji + N'[c' + @T42Emoji + N'] = ''s' + @T42Emoji + N''' AND x = ''s' + NCHAR(0) + N''' AND y = 2',
+           @T42Emoji + N'[c' + @T42Emoji + N'] = ''~Ss' + @T42Emoji + N'~'' AND x = ''~Ss' + NCHAR(0) + N'~'' AND y = 2'),
+    (0, 1, NULL, NULL), (0, 1, N'', NULL);
+
+SELECT @T42Problems += CONCAT(N' case ', c.id, N' gave: ', m.split, N';')
+FROM @T42Cases AS c
+CROSS APPLY (SELECT STRING_AGG(CAST(CASE WHEN p.kind = 'T' THEN p.part ELSE CONCAT(N'~', p.kind, p.part, N'~') END AS nvarchar(max)), N'') WITHIN GROUP (ORDER BY p.seq) AS split
+             FROM AIIndexTuner.fn_SplitLiterals(c.txt, c.qi, c.no_comments, 0) AS p) AS m
+WHERE ISNULL(CAST(m.split AS varbinary(max)), 0x00) <> ISNULL(CAST(c.expected AS varbinary(max)), 0x00);
+
+-- Server names: whole names, longest first.
+IF AIIndexTuner.fn_MaskHosts(N'srv1.db.dbo.t JOIN [SRV1\prod].db.dbo.SRV10 ON host1.x = 1', @T42Hosts) COLLATE Latin1_General_100_BIN2
+   <> N'<host1>.db.dbo.t JOIN [<host2>].db.dbo.SRV10 ON <host3>.x = 1' SET @T42Problems += N' fn_MaskHosts is wrong;';
+
+-- The legend says what a value looks like, never what it is.
+SELECT @T42Problems += CONCAT(N' ', v.value, N' is described as: ', AIIndexTuner.fn_DescribeLiteral(v.kind, v.value), N';')
+FROM (VALUES ('S', N'O''''Brien', N'string, 7 characters'), ('S', N'00420', N'string of digits only, 5 characters'), ('S', N'2026-01-31 10:00', N'string, date or time layout dddd-dd-dd dd:dd'),
+             ('S', N'6F9619FF-8B86-D011-B42D-00C04FC964FF', N'string, uniqueidentifier format'), ('S', N'a_b', N'string, 3 characters, with LIKE wildcard characters inside'),
+             ('B', N'0xDEADBEEF', N'binary, 4 bytes')) AS v(kind, value, expected)
+WHERE AIIndexTuner.fn_DescribeLiteral(v.kind, v.value) COLLATE Latin1_General_100_BIN2 <> v.expected;
+
+-- usp_MaskRows: one value has one token in every row and call, the rest of the row is kept, and text over 4,000 characters is cut partway through a literal.
+CREATE TABLE #MaskMap (token_no int IDENTITY(1, 1), kind char(1) COLLATE DATABASE_DEFAULT NOT NULL, value_hash binary(32) NOT NULL,
+                       value nvarchar(max) COLLATE DATABASE_DEFAULT NOT NULL, token AS CONCAT(N'#', kind, token_no, N'#'), PRIMARY KEY (kind, value_hash));
+DECLARE @T42Json nvarchar(max) = (SELECT v.Id, v.Txt, CAST(1 AS bit) AS QuotedIdentifier
+                                  FROM (VALUES (1, CAST(N'a = ''Open'' AND b = ''open''' AS nvarchar(max))), (2, N'b = 0x1F' + @T42nl + N'AND a = N''Open'''),
+                                               (3, N'a = ''' + REPLICATE(CAST(N'secret ' AS nvarchar(max)), 2000) + N''''), (4, NULL)) AS v(Id, Txt) ORDER BY v.Id FOR JSON PATH);
+EXEC AIIndexTuner.usp_MaskRows @Json = @T42Json OUTPUT, @Property = N'Txt', @MaxChars = 600, @Clean = 1, @MaskLevel = 1, @Hosts = NULL;
+IF @T42Json COLLATE Latin1_General_100_BIN2 <> N'[{"Id":1,"Txt":"a = ''#S1#'' AND b = ''#S2#''"},{"Id":2,"Txt":"b = #B3# AND a = N''#S1#''"},{"Id":3,"Txt":"a = ''#S4#''..."},{"Id":4}]'
+    SET @T42Problems += CONCAT(N' usp_MaskRows gave ', @T42Json, N';');
+SET @T42Json = N'[{"P":"x = ''Open''"}]';
+EXEC AIIndexTuner.usp_MaskRows @Json = @T42Json OUTPUT, @Property = N'P', @MaxChars = 8, @Clean = 0, @MaskLevel = 1, @Hosts = NULL;
+IF @T42Json COLLATE Latin1_General_100_BIN2 <> N'[{"P":"x = ''#S1"}]' SET @T42Problems += CONCAT(N' a second usp_MaskRows call gave ', @T42Json, N';');
+DROP TABLE #MaskMap;
+
+-- fn_RestoreMasked: values are escaped for JSON, and #S1# is not found inside #S11#.
+DECLARE @T42Back nvarchar(max) = AIIndexTuner.fn_RestoreMasked(N'{"f":"a = ''#S1#'' OR a = ''#S11#'' OR a = ''#s1#''"}', N'[{"token":"#S1#","value":"O''''B \"q\" \\"},{"token":"#S11#","value":"z"}]');
+IF ISNULL(JSON_VALUE(@T42Back, '$.f'), N'') COLLATE Latin1_General_100_BIN2 <> N'a = ''O''''B "q" \'' OR a = ''z'' OR a = ''#s1#''' SET @T42Problems += CONCAT(N' fn_RestoreMasked gave ', @T42Back, N';');
+
+IF @T42Problems <> N''
+BEGIN
+    DECLARE @T42Msg nvarchar(2048) = LEFT(N'FAIL T42:' + @T42Problems, 2048);
+    THROW 50999, @T42Msg, 1;
+END;
+PRINT 'PASS T42: string and binary literals become stable tokens and are put back; numbers, names and LIKE wildcards stay; escapes, comments, quoted identifiers, server names and cut-off text are handled';
+GO
+
+/* The whole payload at each level. The probes hold a marker in every place a value can be: a string, a
+   Unicode string, a double-quoted string, a comment, a predicate in the plan, and a histogram. The
+   INSERT is in Query Store too, so it puts the common value together: no query has it as a literal. */
+DROP TABLE IF EXISTS dbo.T42;
+CREATE TABLE dbo.T42 (Id int NOT NULL CONSTRAINT PK_T42 PRIMARY KEY, Tier varchar(30) NULL, Code int NOT NULL, Name nvarchar(60) NOT NULL);
+INSERT dbo.T42 (Id, Tier, Code, Name)
+SELECT value, CASE WHEN value % 100 = 0 THEN 'zqHistRare' WHEN value % 100 = 1 THEN NULL ELSE CONCAT('zqHist', 'Common') END, value % 5000, CONCAT(N'Name', value)
+FROM GENERATE_SERIES(1, 50000);
+CREATE STATISTICS ST_T42_Tier ON dbo.T42 (Tier) WITH FULLSCAN;
+INSERT AIIndexTuner.IndexesToKeep (SchemaName, TableName, IndexName, Reason) VALUES (N'dbo', N'T42', N'PK_T42', N'zqReason');
+GO
+-- One probe for each QUOTED_IDENTIFIER setting: dynamic SQL runs with the procedure's.
+CREATE OR ALTER PROCEDURE dbo.T42ProbeOn AS
+DECLARE @i int = 0, @n int, @sql nvarchar(max) = N'SELECT @n = COUNT(*) /* zqComment */ FROM dbo.T42 AS ' + QUOTENAME(@@SERVERNAME)
+    + N' WHERE UPPER(Name) <> N''zqUnicode''''s'' AND Tier NOT IN (''zqString'', ''zqHistRare'') AND Code <> 4242 OPTION (MAXDOP 1)';
+WHILE @i < 60
+BEGIN
+    EXEC sys.sp_executesql @sql, N'@n int OUTPUT', @n = @n OUTPUT;
+    SET @i += 1;
+END;
+GO
+SET QUOTED_IDENTIFIER OFF;
+GO
+CREATE OR ALTER PROCEDURE dbo.T42ProbeOff AS
+DECLARE @i int = 0, @n int;
+WHILE @i < 60
+BEGIN
+    EXEC sys.sp_executesql N'SELECT @n = COUNT(*) FROM dbo.T42 WHERE LOWER(Name) <> "zqDouble" AND Code <> 4343 OPTION (MAXDOP 1)', N'@n int OUTPUT', @n = @n OUTPUT;
+    SET @i += 1;
+END;
+GO
+SET QUOTED_IDENTIFIER ON;
+GO
+IF EXISTS (SELECT 1 FROM AIIndexTuner.Config)
+    PRINT 'SKIP T42b: AIIndexTuner.Config has a row';
+ELSE
+BEGIN
+    DECLARE @T42Problems nvarchar(max) = N'', @T42Level tinyint = 0, @T42Data nvarchar(max), @T42Part nvarchar(max), @T42Shares nvarchar(max), @T42Token nvarchar(30), @T42Map nvarchar(max), @T42Answer nvarchar(max), @T42Run int, @T42Error int,
+            @T42Try int, @T42Missing nvarchar(max), @T42Cache int, @T42Ns int, @T42Heap int, @T42Qs int;
+    INSERT AIIndexTuner.Config (ConfigId, Endpoint, Deployment, CredentialName) VALUES (1, N'https://t42.invalid/', N't42', N'https://t42.invalid');
+    IF (SELECT MaskLevel FROM AIIndexTuner.Config) <> 1 SET @T42Problems += N' MaskLevel is not 1 by default;';
+    BEGIN TRY UPDATE AIIndexTuner.Config SET MaskLevel = 3; END TRY BEGIN CATCH SET @T42Error = ERROR_NUMBER(); END CATCH;
+    IF ISNULL(@T42Error, 0) <> 547 SET @T42Problems += N' MaskLevel = 3 was accepted;';
+
+    WHILE @T42Level <= 2
+    BEGIN
+        -- Through sp_AIIndexTuner, so that the configured level is the one used. It keeps the payload on the run.
+        -- Each probe must be in all three query sections, whatever the level, or the checks below prove nothing. A
+        -- server short of memory can evict a probe's plan before the collector reads it, so up to three tries.
+        UPDATE AIIndexTuner.Config SET MaskLevel = @T42Level;
+        SELECT @T42Try = 1, @T42Missing = N'?';
+        WHILE @T42Missing <> N'' AND @T42Try <= 3
+        BEGIN
+            EXEC dbo.T42ProbeOn;
+            EXEC dbo.T42ProbeOff;
+            EXEC sys.sp_query_store_flush_db;
+            EXEC dbo.sp_AIIndexTuner @SchemaName = N'dbo', @TableName = N'T42', @TestResponse = N'{"summary": "T42", "recommendations": []}';
+            SELECT @T42Run = MAX(RunId) FROM AIIndexTuner.Run;
+            SELECT @T42Data = CollectedData COLLATE Latin1_General_100_BIN2 FROM AIIndexTuner.Run WHERE RunId = @T42Run;
+            DELETE AIIndexTuner.RunLog WHERE RunId = @T42Run;
+            DELETE AIIndexTuner.Run WHERE RunId = @T42Run;
+
+            SELECT @T42Cache = CHARINDEX(N'=== PLAN CACHE QUERY STATISTICS ===', @T42Data), @T42Ns = CHARINDEX(N'=== NON-SARGABLE PREDICATES ===', @T42Data),
+                   @T42Heap = CHARINDEX(N'=== HEAP TABLE ANALYSIS ===', @T42Data), @T42Qs = CHARINDEX(N'=== QUERY STORE WORKLOAD INSIGHTS ===', @T42Data);
+            SELECT @T42Missing = ISNULL(STRING_AGG(CONCAT(N' level ', @T42Level, N': probe ', v.code, N' is missing from ', s.name, N';'), N''), N'')
+            FROM (VALUES (N'the plan cache', @T42Cache, @T42Ns), (N'the predicates', @T42Ns, @T42Heap), (N'Query Store', @T42Qs, LEN(@T42Data))) AS s(name, start_at, end_at)
+            CROSS JOIN (VALUES (N'4242'), (N'4343')) AS v(code)
+            WHERE CHARINDEX(v.code, SUBSTRING(@T42Data, s.start_at, s.end_at - s.start_at)) = 0;
+            SET @T42Try += 1;
+        END;
+        SET @T42Problems += @T42Missing;
+        -- The section's JSON starts right after its header, and LARGE TABLES follows it.
+        SET @T42Part = SUBSTRING(@T42Data, CHARINDEX(N'=== SKEWED LOW-CARDINALITY COLUMNS ===', @T42Data), CHARINDEX(N'=== LARGE TABLES ===', @T42Data) - CHARINDEX(N'=== SKEWED LOW-CARDINALITY COLUMNS ===', @T42Data));
+        SET @T42Part = SUBSTRING(@T42Part, CHARINDEX(N'[', @T42Part), LEN(@T42Part));
+        SET @T42Part = LEFT(@T42Part, LEN(@T42Part) - CHARINDEX(N']', REVERSE(@T42Part)) + 1);
+        SET @T42Shares = (SELECT JSON_VALUE(r.value, '$.ValueShares') FROM OPENJSON(@T42Part) AS r WHERE JSON_VALUE(r.value, '$.ColumnName') = N'Tier');
+
+        IF CHARINDEX(N'section skipped', @T42Data) > 0 SET @T42Problems += CONCAT(N' level ', @T42Level, N': a section was skipped;');
+
+        -- shown_to: the highest level that still sends the marker.
+        SELECT @T42Problems += CONCAT(N' level ', @T42Level, N': ', v.marker, CASE WHEN @T42Level <= v.shown_to THEN N' is missing;' ELSE N' was sent;' END)
+        FROM (VALUES (N'zqString', 0), (N'zqUnicode', 0), (N'zqDouble', 0), (N'zqComment', 1), (N'zqHistRare', 0), (N'zqHistCommon', 1), (N'zqReason', 1),
+                     (CAST(N'Server Name: ' + @@SERVERNAME AS nvarchar(200)), 1), (STRING_ESCAPE(QUOTENAME(@@SERVERNAME), 'json'), 1)) AS v(marker, shown_to)
+        WHERE CASE WHEN CHARINDEX(UPPER(v.marker COLLATE Latin1_General_100_BIN2), UPPER(@T42Data COLLATE Latin1_General_100_BIN2)) > 0 THEN 1 ELSE 0 END
+              <> CASE WHEN @T42Level <= v.shown_to THEN 1 ELSE 0 END;
+
+        IF (@T42Level = 0 AND (@T42Data LIKE N'%=== MASKED LITERALS ===%' OR @T42Data LIKE N'%#S[0-9]%')) OR (@T42Level > 0 AND @T42Data NOT LIKE N'%=== MASKED LITERALS ===%string%: #S1#%')
+            SET @T42Problems += CONCAT(N' level ', @T42Level, N': the MASKED LITERALS section is wrong;');
+        -- The rare value, at 1%, has the same token in ValueShares as in the query that filters on it. NULL is shown.
+        IF ISNULL(@T42Shares, N'') NOT LIKE N'%NULL: 1.00[%]%' SET @T42Problems += CONCAT(N' level ', @T42Level, N': ValueShares is ', @T42Shares, N';');
+        SET @T42Token = (SELECT REPLACE(LTRIM(value), N': 1.00%', N'') FROM STRING_SPLIT(@T42Shares, N',') WHERE value LIKE N'%: 1.00[%]' AND value NOT LIKE N'%NULL%');
+        IF @T42Level > 0 AND (ISNULL(@T42Token, N'') NOT LIKE N'#S[0-9]%#' OR CHARINDEX(N'''' + @T42Token + N'''', SUBSTRING(@T42Data, @T42Cache, @T42Ns - @T42Cache)) = 0
+                              OR CHARINDEX(N'''' + @T42Token + N'''', @T42Data, @T42Qs) = 0 OR NOT EXISTS (SELECT 1 FROM STRING_SPLIT(SUBSTRING(@T42Data, CHARINDEX(N'=== MASKED LITERALS ===', @T42Data), LEN(@T42Data)), NCHAR(10))
+                                            WHERE value LIKE N'string, 10 characters: %' AND CHARINDEX(N' ' + @T42Token, value) > 0))
+            SET @T42Problems += CONCAT(N' level ', @T42Level, N': the rare value is ', @T42Token, N' in ValueShares, not the token in the queries and the legend;');
+        IF @T42Level = 2 AND @T42Shares NOT LIKE N'#S[0-9]%#: 98.00[%]%' SET @T42Problems += N' level 2: the common histogram value has no token;';
+        IF @T42Level = 2 AND CHARINDEX(N'[<host1>]', @T42Data) = 0 SET @T42Problems += N' level 2: the server name in query text is not <host1>;';
+
+        SET @T42Level += 1;
+    END;
+
+    -- The procedure checks its own parameter too.
+    SET @T42Error = NULL;
+    BEGIN TRY EXEC AIIndexTuner.usp_CollectData @SchemaName = N'dbo', @TableName = N'T42', @MaskLevel = 3, @Data = @T42Data OUTPUT; END TRY BEGIN CATCH SET @T42Error = ERROR_NUMBER(); END CATCH;
+    IF ISNULL(@T42Error, 0) <> 50217 SET @T42Problems += N' usp_CollectData accepted @MaskLevel = 3;';
+
+    -- A caller that passes no level, or NULL, gets masked literals. The values come back in @MaskMap.
+    EXEC AIIndexTuner.usp_CollectData @SchemaName = N'dbo', @TableName = N'T42', @MaskLevel = NULL, @Data = @T42Data OUTPUT, @MaskMap = @T42Map OUTPUT;
+    IF @T42Data LIKE N'%zqString%' OR @T42Data NOT LIKE N'%=== MASKED LITERALS ===%' SET @T42Problems += N' @MaskLevel = NULL does not mask literals;';
+    IF NOT EXISTS (SELECT 1 FROM OPENJSON(@T42Map) WITH (token nvarchar(30), value nvarchar(max)) WHERE value = N'zqUnicode''''s') SET @T42Problems += N' @MaskMap lacks a value;';
+    IF AIIndexTuner.fn_SystemPrompt() NOT LIKE N'%When the input has a MASKED LITERALS section%Never write a token that is not in the input%' SET @T42Problems += N' the system prompt does not explain the tokens;';
+
+    -- The answer's tokens become values again in the recommendation, while the stored response keeps them. #S1# is
+    -- in this payload, whichever value it stands for. #S99999# is not, so the script that has it gets a warning.
+    UPDATE AIIndexTuner.Config SET MaskLevel = 2;
+    SET @T42Answer = N'{"summary": "T42 on <host1>", "recommendations": [
+        {"priority": 1, "category": "CreateIndex", "title": "T42 known", "schema": "dbo", "table": "T42", "index_name": "IX_T42_1", "key_columns": ["Code"], "filter_predicate": "Tier = ''#S1#''",
+         "rationale": "r", "script": "CREATE INDEX IX_T42_1 ON dbo.T42 (Code) WHERE Tier = ''#S1#'';"},
+        {"priority": 2, "category": "CreateIndex", "title": "T42 unknown", "schema": "dbo", "table": "T42", "index_name": "IX_T42_2", "key_columns": ["Code"], "filter_predicate": "Tier = ''#S99999#''",
+         "rationale": "r", "script": "CREATE INDEX IX_T42_2 ON dbo.T42 (Code) WHERE Tier = ''#S99999#'';"}]}';
+    EXEC dbo.sp_AIIndexTuner @SchemaName = N'dbo', @TableName = N'T42', @TestResponse = @T42Answer;
+    SET @T42Run = (SELECT MAX(RunId) FROM AIIndexTuner.Run);
+    IF NOT EXISTS (SELECT 1 FROM AIIndexTuner.Recommendation WHERE RunId = @T42Run AND Title = N'T42 known' AND ScriptWarning IS NULL
+                   AND Script LIKE N'%WHERE Tier = ''_%''%' AND Script NOT LIKE N'%#S%' AND FilterPredicate LIKE N'Tier = ''_%''' AND FilterPredicate NOT LIKE N'%#S%')
+        SET @T42Problems += N' a token in the answer was not replaced by its value;';
+    IF NOT EXISTS (SELECT 1 FROM AIIndexTuner.Recommendation WHERE RunId = @T42Run AND Title = N'T42 unknown' AND ScriptWarning LIKE N'%masked value that could not be put back%')
+        SET @T42Problems += N' a token that stands for nothing has no warning;';
+    IF NOT EXISTS (SELECT 1 FROM AIIndexTuner.Run WHERE RunId = @T42Run AND RawResponse LIKE N'%T42 on <host1>%#S1#%' AND CollectedData NOT LIKE N'%zqHist%' AND Summary = N'T42 on ' + @@SERVERNAME)
+        SET @T42Problems += N' the stored payload or response has a value, or the summary has a token;';
+
+    -- A replayed payload has tokens but not their values.
+    SET @T42Data = (SELECT CollectedData FROM AIIndexTuner.Run WHERE RunId = @T42Run);
+    EXEC dbo.sp_AIIndexTuner @SchemaName = N'dbo', @TableName = N'T42', @CollectedData = @T42Data, @TestResponse = @T42Answer;
+    IF (SELECT COUNT(*) FROM AIIndexTuner.Recommendation WHERE RunId = (SELECT MAX(RunId) FROM AIIndexTuner.Run) AND ScriptWarning LIKE N'%masked value that could not be put back%') <> 2
+        SET @T42Problems += N' a replayed payload''s tokens have no warning;';
+    DELETE AIIndexTuner.Recommendation WHERE RunId >= @T42Run;
+    DELETE AIIndexTuner.RunLog WHERE RunId >= @T42Run;
+    DELETE AIIndexTuner.Run WHERE RunId >= @T42Run;
+
+    DELETE AIIndexTuner.Config;
+    DELETE AIIndexTuner.IndexesToKeep WHERE TableName = N'T42';
+    DROP PROCEDURE dbo.T42ProbeOn, dbo.T42ProbeOff;
+    DROP TABLE dbo.T42;
+    IF @T42Problems <> N''
+    BEGIN
+        DECLARE @T42Msg nvarchar(2048) = LEFT(N'FAIL T42b:' + @T42Problems, 2048);
+        THROW 50999, @T42Msg, 1;
+    END;
+    PRINT 'PASS T42b: MaskLevel 0 sends values as they are, 1 (the default) masks literals in the plan cache, predicates and Query Store, and 2 also masks histogram values, comments and server names; the values are put back in the recommendations only';
 END;
 GO
 

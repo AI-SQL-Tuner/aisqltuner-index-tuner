@@ -210,7 +210,8 @@ UPDATE AIIndexTuner.Config SET
     UseBackgroundMode   = 1,         -- poll for the response so long runs are not cut off at 230 seconds
     MaxWaitSec          = 900,
     UseStructuredOutput = 1,         -- schema-constrained JSON; set 0 for a model that rejects it
-    IncludeQueryText    = 1,         -- 0 leaves plan cache query text out of the prompt
+    IncludeQueryText    = 1,         -- 0 leaves query text and predicates out of the prompt
+    MaskLevel           = 1,         -- masked before sending: 0 = nothing, 1 = string and binary literals, 2 = also column values, comments and server names
     KeepRunDetail       = 1,         -- keep the collected data and raw response on AIIndexTuner.Run
     MaxPayloadChars     = 500000,    -- larger collected data fails before the request; NULL = no limit
     EnableLogging       = 1,         -- log each step of a run to AIIndexTuner.RunLog
