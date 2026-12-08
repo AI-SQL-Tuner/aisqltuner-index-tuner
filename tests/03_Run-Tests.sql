@@ -730,7 +730,9 @@ IF NOT EXISTS (SELECT 1 FROM sys.stats WHERE object_id = OBJECT_ID(N'dbo.Orders'
 IF NOT EXISTS (SELECT 1 FROM sys.stats WHERE object_id = OBJECT_ID(N'dbo.Orders') AND name = N'ST_T18_Status')
     CREATE STATISTICS ST_T18_Status ON dbo.Orders (Status) WITH FULLSCAN;
 DECLARE @Data nvarchar(max);
-EXEC AIIndexTuner.usp_CollectData @MaskLevel = 0, @Data = @Data OUTPUT;   -- masked, 'Gift wrap' is the token of the literal in the test data's own script (T42)
+-- Not masked, so that the value shows: 'Gift wrap' is also a literal in the INSERT that made the test data,
+-- so the default level would send a token for it. T42b tests masking.
+EXEC AIIndexTuner.usp_CollectData @MaskLevel = 0, @Data = @Data OUTPUT;
 DECLARE @Skew nvarchar(max) = SUBSTRING(@Data, CHARINDEX(N'=== SKEWED LOW-CARDINALITY COLUMNS ===', @Data),
                                         CHARINDEX(N'=== LARGE TABLES ===', @Data) - CHARINDEX(N'=== SKEWED LOW-CARDINALITY COLUMNS ===', @Data));
 IF @Skew NOT LIKE N'%"TableName":"\[dbo\].\[Orders\]","ColumnName":"Notes","ColumnType":"nvarchar(200)","HistogramRows":300000,%"ValueShares":"NULL: 90.00\%, Gift wrap: 10.00\%"%' ESCAPE N'\'
@@ -2490,6 +2492,11 @@ BEGIN
 
         SET @T42Level += 1;
     END;
+
+    -- The procedure checks its own parameter too.
+    SET @T42Error = NULL;
+    BEGIN TRY EXEC AIIndexTuner.usp_CollectData @SchemaName = N'dbo', @TableName = N'T42', @MaskLevel = 3, @Data = @T42Data OUTPUT; END TRY BEGIN CATCH SET @T42Error = ERROR_NUMBER(); END CATCH;
+    IF ISNULL(@T42Error, 0) <> 50217 SET @T42Problems += N' usp_CollectData accepted @MaskLevel = 3;';
 
     -- A caller that passes no level, or NULL, gets masked literals. The values come back in @MaskMap.
     EXEC AIIndexTuner.usp_CollectData @SchemaName = N'dbo', @TableName = N'T42', @MaskLevel = NULL, @Data = @T42Data OUTPUT, @MaskMap = @T42Map OUTPUT;

@@ -151,6 +151,7 @@ BEGIN
 
     SET @Data = N'';
     SET @MaskLevel = ISNULL(@MaskLevel, 1);
+    IF @MaskLevel > 2 THROW 50217, N'@MaskLevel must be 0 (nothing), 1 (literals) or 2 (literals and identities).', 1;
     SET @MaskMap = NULL;
     DECLARE @LogId int, @LogChars int;   -- the open RunLog step
 

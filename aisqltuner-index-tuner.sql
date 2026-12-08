@@ -824,8 +824,9 @@ END;
 GO
 
 /* Masks one property of each row in a JSON array of collected rows, before the array joins the payload
-   (issue #76), then shortens it as the unmasked text would be. The property holds the raw text, up to
-   4,001 characters; the row's QuotedIdentifier (see fn_SplitLiterals) is read and removed.
+   (issue #76), then shortens it as the unmasked text would be. The property holds the raw text.
+   Its first 4,000 characters are used; callers pass 4,001, so that longer text is known to be cut and
+   gets a "...". The row's QuotedIdentifier (see fn_SplitLiterals) is read and removed.
    Each value becomes a token, #S1# for a string and #B2# for a binary value, the same one everywhere in
    the payload, so the model still sees which queries use the same value. The tokens are kept in the
    caller's #MaskMap. The values never leave the database: sp_AIIndexTuner puts them back in the answer. */
@@ -1102,6 +1103,7 @@ BEGIN
 
     SET @Data = N'';
     SET @MaskLevel = ISNULL(@MaskLevel, 1);
+    IF @MaskLevel > 2 THROW 50217, N'@MaskLevel must be 0 (nothing), 1 (literals) or 2 (literals and identities).', 1;
     SET @MaskMap = NULL;
     DECLARE @LogId int, @LogChars int;   -- the open RunLog step
 
