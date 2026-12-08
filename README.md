@@ -383,7 +383,8 @@ WHERE ep.name = N'AIIndexTuner';
 | `UseBackgroundMode` | 1 | Send the request with `"background": true` and poll it, so a long reasoning run is not cut off at 230 seconds |
 | `MaxWaitSec` / `PollIntervalSec` | 900 / 5 | Polling limits in background mode; `MaxWaitSec` must be at least 1 |
 | `UseStructuredOutput` | 1 | Schema-constrained JSON; set 0 for a model that rejects it |
-| `IncludeQueryText` | 1 | 0 leaves plan cache query text out of the prompt |
+| `IncludeQueryText` | 1 | 0 leaves query text and predicates out of the prompt |
+| `MaskLevel` | 1 | What is masked before anything is sent: 0 nothing, 1 literals, 2 literals and identities. See [Data disclosure](#data-disclosure) |
 | `KeepRunDetail` | 1 | Keep the collected data and raw response on each run |
 | `MaxPayloadChars` | 500000 | The largest collected payload sent to the model, in characters (NULL = no limit). A larger one fails before the request with an error that names its size; narrow the scope or raise the limit |
 | `EnableLogging` | 1 | Log each step of a run to `AIIndexTuner.RunLog`; `sp_AIIndexTuner @Logging` overrides it for one call |
@@ -557,7 +558,7 @@ To see exactly what would be sent, run `EXEC dbo.sp_AIIndexTuner @CollectOnly = 
 
 **What is sent.** The payload includes:
 
-- the server name (`@@SERVERNAME`), database name, edition, version and product level, and the
+- the server name (`@@SERVERNAME`; masked at `MaskLevel = 2`), database name, edition, version and product level, and the
   times the usage statistics start from (server start, database creation, latest restore and
   the error log's "Starting up database" message)
 - object, index, column, constraint and statistics names, with column types
@@ -566,17 +567,45 @@ To see exactly what would be sent, run `EXEC dbo.sp_AIIndexTuner @CollectOnly = 
 - **column values**: for each skewed low-cardinality column (up to 20), each value in its
   statistics histogram (up to 10 per column, the first 60 characters of each) with its share of
   the rows, for example `Closed: 99.50%, Open: 0.50%`. These are table data, not metadata, so a
-  column such as a status, country or customer tier sends its actual values. There is no setting
-  that leaves them out; scope the run with `@SchemaName` and `@TableName` to limit which tables
-  are read.
+  column such as a status, country or customer tier sends its actual values, unless the value is
+  also a masked literal in a collected query. `MaskLevel = 2` masks all of them except numbers and
+  `NULL`. Scope the run with `@SchemaName` and `@TableName` to limit which tables are read.
+- the indexes in `AIIndexTuner.IndexesToKeep`, with the `Reason` you gave (left out at
+  `MaskLevel = 2`)
 - up to 600 characters of each of the top plan cache statements
 - up to 400 characters of each non-SARGable predicate, from the plan
 - up to 600 characters of each Query Store query in the workload and forced plan failure
   sections, and up to 200 characters of each query in the cardinality estimation and degree of
   parallelism feedback sections
 
-Statement text and predicates can contain literal values. Set `IncludeQueryText = 0` to leave out
-all of the query text and predicates above; it does not affect the column values.
+**Masking.** Statement text and predicates can contain literal values, so by default they are
+replaced by tokens before the payload leaves the database. `AIIndexTuner.Config.MaskLevel` sets
+what is masked:
+
+| `MaskLevel` | Masked |
+|---|---|
+| 0 | Nothing |
+| 1, literals (default) | String and binary literals in query text and predicates, and quoted values in comments. A skewed column's value is masked when it is also one of those literals |
+| 2, literals and identities | Also every string, date and binary value of the skewed columns, all comments, the `IndexesToKeep` reasons, and server names: this server's and its linked servers' |
+
+```sql
+UPDATE AIIndexTuner.Config SET MaskLevel = 2 WHERE ConfigId = 1;
+```
+
+- `State = 'Open'` is sent as `State = '#S1#'`, and a server name as `<host1>`. One value has the
+  same token everywhere in the payload, so the model can still match a query to the rare value it
+  filters on and recommend a filtered index. The payload ends with each token's type and length,
+  and for a date its layout, but not its content.
+- The real values are put back in the recommendations, so `Script` and `FilterPredicate` run as they
+  are. `Run.CollectedData` and `Run.RawResponse` keep the tokens. A script with a token that could
+  not be put back gets a `ScriptWarning`.
+- **Not masked at any level**: numbers, which the model needs to judge ranges and filtered indexes
+  (so an account number stored as a number is sent), a `%` at either end of a string, and database,
+  schema, table, column, index and other object names, even if a name holds personal data. At level
+  1, the words of a comment outside quotes are sent too.
+
+`IncludeQueryText` is a separate setting: 0 leaves out all of the query text and predicates above.
+It does not affect the column values, which `MaskLevel = 2` masks either way.
 
 **Copies kept after the run.**
 
@@ -773,7 +802,7 @@ All three ran on SQL Server 2025 Enterprise Developer, with `gpt-5.6-luna` at `m
 
 Reports: [challenge](bench/results/impact-20261028-VMEnt-SQL25-challenge.md), [sqlstorm-oltp](bench/results/impact-20261030-VMEnt-SQL25-sqlstorm-oltp.md), [tpch10-realistic](bench/results/impact-20261030-VMEnt-SQL25-tpch10-realistic.md).
 
-`sp_AIIndexTuner @CollectedData = N'…'` runs the model on supplied diagnostics instead of collecting them, for example a run's `AIIndexTuner.Run.CollectedData`. The benchmark uses it so that every iteration answers the same input. `AIIndexTuner.Run` records the payload's SHA-256, collection and model time, apply time, and the number of background polls.
+`sp_AIIndexTuner @CollectedData = N'…'` runs the model on supplied diagnostics instead of collecting them, for example a run's `AIIndexTuner.Run.CollectedData`. The benchmark uses it so that every iteration answers the same input. A masked payload keeps its tokens: the values are not stored, so they cannot be put back in a replayed run's scripts, which get a `ScriptWarning`. `AIIndexTuner.Run` records the payload's SHA-256, collection and model time, apply time, and the number of background polls.
 
 ## Release notes
 

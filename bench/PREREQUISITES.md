@@ -68,6 +68,7 @@ It also needs rights to create tables and schemas, so the build can run. On `VME
 | `ReasoningEffort` | `medium` |
 | `UseBackgroundMode` | `1` |
 | `KeepRunDetail` | `1`. The payload variants are built from the first base run's collected data |
+| `MaskLevel` | `0`. The rubric replays payloads, whose masked values cannot be put back, and earlier batches were not masked |
 
 `Run-Rubric.ps1` stops if the deployment or effort differs from `-ExpectedDeployment` / `-ExpectedEffort` (defaults `gpt-5.6-luna` / `medium`), so a run is never recorded against the wrong model by accident.
 

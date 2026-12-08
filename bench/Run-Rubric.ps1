@@ -160,7 +160,7 @@ if ($Mode -eq 'Validate') {
 
 # ----- Prerequisites 3 and 5 (need the installed objects) -----
 $cfg = Get-Json @"
-SELECT c.Deployment, c.ReasoningEffort, c.UseBackgroundMode, c.KeepRunDetail, c.CredentialName,
+SELECT c.Deployment, c.ReasoningEffort, c.UseBackgroundMode, c.KeepRunDetail, c.MaskLevel, c.CredentialName,
        CAST(CASE WHEN EXISTS (SELECT 1 FROM sys.database_scoped_credentials WHERE name = c.CredentialName) THEN 1 ELSE 0 END AS bit) AS CredentialExists,
        CAST(CASE WHEN EXISTS (SELECT 1 FROM sys.symmetric_keys WHERE name = N'##MS_DatabaseMasterKey##') THEN 1 ELSE 0 END AS bit) AS MasterKeyExists
 FROM AIIndexTuner.Config AS c WHERE c.ConfigId = 1
@@ -173,6 +173,7 @@ Assert-Prerequisite "5. Deployment $ExpectedDeployment" ($cfg.Deployment -eq $Ex
 Assert-Prerequisite "5. Reasoning effort $ExpectedEffort" ($cfg.ReasoningEffort -eq $ExpectedEffort) "configured effort is $($cfg.ReasoningEffort)"
 Assert-Prerequisite '5. UseBackgroundMode = 1' ([bool]$cfg.UseBackgroundMode) 'set UseBackgroundMode = 1'
 Assert-Prerequisite '5. KeepRunDetail = 1' ([bool]$cfg.KeepRunDetail) 'set KeepRunDetail = 1; the payload variants need the base run''s collected data'
+Assert-Prerequisite '5. MaskLevel = 0' ($cfg.MaskLevel -eq 0) 'set MaskLevel = 0; a replayed payload''s masked values cannot be put back, and earlier batches were not masked'
 
 # ----- Live runs -----
 $schemaLiteral = if ($baseSchema) { "N'$baseSchema'" } else { 'NULL' }

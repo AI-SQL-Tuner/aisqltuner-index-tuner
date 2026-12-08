@@ -134,7 +134,9 @@ CREATE OR ALTER PROCEDURE AIIndexTuner.usp_CollectData
     @IncludeQueryText bit = 1,
     @Data             nvarchar(max) OUTPUT,
     @RunId            int = NULL,   -- for AIIndexTuner.RunLog
-    @Logging          bit = 0       -- 1 = log each section to AIIndexTuner.RunLog (issue #38)
+    @Logging          bit = 0,      -- 1 = log each section to AIIndexTuner.RunLog (issue #38)
+    @MaskLevel        tinyint = 1,  -- AIIndexTuner.Config.MaskLevel: 0 = nothing, 1 = literals, 2 = literals and identities (issue #76)
+    @MaskMap          nvarchar(max) = NULL OUTPUT   -- the masked values, for fn_RestoreMasked: JSON array of {"token", "value"}; never sent
 AS
 BEGIN
     SET NOCOUNT ON;
@@ -148,6 +150,8 @@ BEGIN
             @RestartCleared nvarchar(200) = N'Index usage statistics, missing index statistics, index operational statistics and the plan cache';
 
     SET @Data = N'';
+    SET @MaskLevel = ISNULL(@MaskLevel, 1);
+    SET @MaskMap = NULL;
     DECLARE @LogId int, @LogChars int;   -- the open RunLog step
 
     /* Bound the collector's impact on a busy server (issue #52). DBCC SHOW_STATISTICS, the statistics
@@ -166,6 +170,42 @@ BEGIN
         FROM AIIndexTuner.Config WHERE ConfigId = 1;
     DECLARE @PhysicalStatsOff nvarchar(200) = N'(skipped: physical stats are turned off, AIIndexTuner.Config.CollectPhysicalStats = 0)';
 
+    /* MaskLevel 2: the server names to replace in query text (fn_MaskHosts). <host1> is this server, under
+       any of its names; linked servers follow. A name that is also this database's, or that of a schema,
+       object or column in it, is left alone: it is sent as that name anyway, and replacing it would
+       garble the query. */
+    DECLARE @Hosts nvarchar(max);
+    -- The tokens and the values they stand for, filled by usp_MaskRows. One value has one token in the whole payload.
+    CREATE TABLE #MaskMap (token_no int IDENTITY(1, 1), kind char(1) COLLATE DATABASE_DEFAULT NOT NULL, value_hash binary(32) NOT NULL,
+                           value nvarchar(max) COLLATE DATABASE_DEFAULT NOT NULL, token AS CONCAT(N'#', kind, token_no, N'#'), PRIMARY KEY (kind, value_hash));
+    DECLARE @MaskText bit = CASE WHEN @IncludeQueryText = 1 AND @MaskLevel > 0 THEN 1 ELSE 0 END;
+    IF @MaskLevel = 2
+    BEGIN
+        DECLARE @HostNames TABLE (name nvarchar(4000) COLLATE Latin1_General_100_CI_AS, host_no int);
+        INSERT @HostNames (name, host_no)
+        SELECT n.name, 1
+        FROM (VALUES (CAST(@@SERVERNAME AS nvarchar(4000))), (CAST(SERVERPROPERTY('ServerName') AS nvarchar(4000))),
+                     (CAST(SERVERPROPERTY('MachineName') AS nvarchar(4000))), (CAST(SERVERPROPERTY('ComputerNamePhysicalNetBIOS') AS nvarchar(4000)))) AS n(name);
+        BEGIN TRY
+            -- Dynamic, because a view the platform lacks would otherwise fail the procedure, not this block.
+            INSERT @HostNames (name, host_no)
+            EXEC sys.sp_executesql N'SELECT v.name, CASE WHEN s.server_id = 0 THEN 1 ELSE 1 + DENSE_RANK() OVER (ORDER BY CASE WHEN s.server_id = 0 THEN 2147483647 ELSE s.server_id END) END
+                                     FROM sys.servers /* AIIndexTuner collector */ AS s CROSS APPLY (VALUES (CAST(s.name AS nvarchar(4000))), (s.data_source)) AS v(name);';
+        END TRY
+        BEGIN CATCH
+            -- No sys.servers here, or the caller uses INSERT ... EXEC: this server's own names are still masked.
+        END CATCH;
+        SET @Hosts = (
+            SELECT h.name, CONCAT(N'<host', MIN(h.host_no), N'>') AS token
+            FROM @HostNames AS h
+            WHERE h.name <> N'' AND h.name <> DB_NAME() COLLATE Latin1_General_100_CI_AS
+              AND NOT EXISTS (SELECT 1 FROM sys.schemas AS s WHERE s.name COLLATE Latin1_General_100_CI_AS = h.name)
+              AND NOT EXISTS (SELECT 1 FROM sys.objects AS o WHERE o.name COLLATE Latin1_General_100_CI_AS = h.name)
+              AND NOT EXISTS (SELECT 1 FROM sys.columns AS c WHERE c.name COLLATE Latin1_General_100_CI_AS = h.name)
+            GROUP BY h.name
+            FOR JSON PATH);
+    END;
+
     EXEC AIIndexTuner.usp_LogStep @Logging, @RunId, N'SERVER INFORMATION', @Data, @LogId = @LogId OUTPUT, @CharsAtStart = @LogChars OUTPUT;
     /* ===== Server information ===== */
     SELECT @MajorVersion = MAX(compatibility_level) / 10 FROM sys.databases;
@@ -181,7 +221,7 @@ BEGIN
     END;
 
     SET @Data += CONCAT(
-        N'Server Name: ', @@SERVERNAME, @nl,
+        N'Server Name: ', CASE WHEN @MaskLevel = 2 THEN N'<host1>' ELSE @@SERVERNAME END, @nl,
         N'Database Name: ', DB_NAME(), @nl,
         N'SQL Server Edition: ', CAST(SERVERPROPERTY('Edition') AS nvarchar(128)), @nl,
         N'Engine Edition: ', @EngineEditionName, @nl,
@@ -436,7 +476,8 @@ BEGIN
     BEGIN TRY
         DECLARE @MinUsageDays int = ISNULL((SELECT MinUsageDays FROM AIIndexTuner.Config WHERE ConfigId = 1), 7);
         SELECT @j = (
-            SELECT k.SchemaName + N'.' + k.TableName AS TableName, k.IndexName, k.Reason
+            SELECT k.SchemaName + N'.' + k.TableName AS TableName, k.IndexName,
+                   CASE WHEN @MaskLevel < 2 THEN k.Reason END AS Reason   -- free text, so left out as a comment is
             FROM AIIndexTuner.IndexesToKeep AS k
             INNER JOIN sys.schemas AS sch ON sch.name = k.SchemaName
             INNER JOIN sys.objects AS obj ON obj.schema_id = sch.schema_id AND obj.name = k.TableName AND obj.type = 'U'
@@ -633,15 +674,22 @@ BEGIN
                 qs.total_logical_reads / qs.execution_count AS AvgLogicalReads,
                 qs.max_grant_kb AS MaxGrantKB,
                 qs.max_spills AS MaxSpills,
+                -- Text to mask goes to usp_MaskRows whole, up to the 4,000 characters it reads; it applies the 600.
                 CASE WHEN @IncludeQueryText = 1 THEN
                     LEFT(SUBSTRING(st.text, (qs.statement_start_offset / 2) + 1,
-                        ((CASE qs.statement_end_offset WHEN -1 THEN DATALENGTH(st.text) ELSE qs.statement_end_offset END - qs.statement_start_offset) / 2) + 1), 600)
-                ELSE N'(query text omitted by configuration)' END AS QueryText
+                        ((CASE qs.statement_end_offset WHEN -1 THEN DATALENGTH(st.text) ELSE qs.statement_end_offset END - qs.statement_start_offset) / 2) + 1),
+                        CASE WHEN @MaskText = 1 THEN 4001 ELSE 600 END)
+                ELSE N'(query text omitted by configuration)' END AS QueryText,
+                CASE WHEN @MaskText = 1 THEN COALESCE(sm.uses_quoted_identifier, pdb.quoted_identifier) END AS QuotedIdentifier
             FROM sys.dm_exec_query_stats AS qs
             CROSS APPLY sys.dm_exec_sql_text(qs.sql_handle) AS st
             -- The plan's dbid attribute is the database the statement ran in; sql_text's dbid is NULL
             -- for every ad hoc batch, which would pull in other databases' queries.
-            CROSS APPLY (SELECT CAST(pa.value AS int) AS dbid FROM sys.dm_exec_plan_attributes(qs.plan_handle) AS pa WHERE pa.attribute = N'dbid') AS pdb
+            -- QUOTED_IDENTIFIER, for usp_MaskRows: the module's setting, or else the session's (set_options bit 64).
+            CROSS APPLY (SELECT MAX(CASE WHEN pa.attribute = N'dbid' THEN CAST(pa.value AS int) ELSE 0 END) AS dbid,
+                                CAST(MAX(CASE WHEN pa.attribute = N'set_options' THEN CAST(pa.value AS int) ELSE 0 END) & 64 AS bit) AS quoted_identifier
+                         FROM sys.dm_exec_plan_attributes(qs.plan_handle) AS pa WHERE pa.attribute IN (N'dbid', N'set_options')) AS pdb
+            LEFT JOIN sys.sql_modules AS sm ON sm.object_id = st.objectid AND st.dbid = DB_ID()
             WHERE pdb.dbid = DB_ID()
               -- Leave out this tool's own statements: its AIIndexTuner* schemas, the sp_AIIndexTuner* procs in dbo,
               -- ad hoc batches that call or query them, and its dynamic SQL, which carries an AIIndexTuner marker.
@@ -649,6 +697,7 @@ BEGIN
               AND st.text NOT LIKE N'%AIIndexTuner%'
             ORDER BY qs.total_worker_time DESC
             FOR JSON PATH);
+        IF @MaskText = 1 EXEC AIIndexTuner.usp_MaskRows @Json = @j OUTPUT, @Property = N'QueryText', @MaxChars = 600, @Clean = 0, @MaskLevel = @MaskLevel, @Hosts = @Hosts;
         SET @Data += CONCAT(@nl, N'=== PLAN CACHE QUERY STATISTICS ===', @nl, ISNULL(@j, N'(none)'), @nl);
     END TRY
     BEGIN CATCH
@@ -726,9 +775,11 @@ BEGIN
                 k.execution_count AS ExecutionCount,
                 k.total_worker_time / k.execution_count AS AvgCpuTimeMicroseconds,
                 k.total_logical_reads / k.execution_count AS AvgLogicalReads,
-                -- The predicate can hold literals, so it follows IncludeQueryText.
-                CASE WHEN @IncludeQueryText = 1 THEN LEFT(REPLACE(p.predicate, QUOTENAME(DB_NAME()) + N'.', N''), 400)
-                ELSE N'(predicate omitted by configuration)' END AS Predicate
+                -- The predicate can hold literals, so it follows IncludeQueryText and MaskLevel. Showplan
+                -- writes strings in single quotes whatever the session's QUOTED_IDENTIFIER.
+                CASE WHEN @IncludeQueryText = 1 THEN LEFT(REPLACE(p.predicate, QUOTENAME(DB_NAME()) + N'.', N''), CASE WHEN @MaskText = 1 THEN 4001 ELSE 400 END)
+                ELSE N'(predicate omitted by configuration)' END AS Predicate,
+                CASE WHEN @MaskText = 1 THEN CAST(1 AS bit) END AS QuotedIdentifier
             FROM (SELECT DISTINCT stmt_id, query_hash, execution_count, total_worker_time, total_logical_reads, schema_name, table_name, column_name
                   FROM #NonSargable
                   WHERE schema_name NOT LIKE N'AIIndexTuner%'
@@ -741,6 +792,7 @@ BEGIN
                          ORDER BY n.node_id DESC) AS p
             ORDER BY k.total_worker_time DESC, TableName, ColumnName
             FOR JSON PATH);
+        IF @MaskText = 1 EXEC AIIndexTuner.usp_MaskRows @Json = @j OUTPUT, @Property = N'Predicate', @MaxChars = 400, @Clean = 0, @MaskLevel = @MaskLevel, @Hosts = @Hosts;
         SET @Data += CONCAT(@nl, N'=== NON-SARGABLE PREDICATES ===', @nl, ISNULL(@j, N'(none)'), @nl);
     END TRY
     BEGIN CATCH
@@ -992,7 +1044,14 @@ BEGIN
        2 to 10 values, one value per step, where one value holds 80% or more of the rows or one holds
        5% or less. Density alone says State has 2 values; this says Open is 0.5% of the rows. A query
        for a rare value is served by a filtered index, and SQL Server often suggests no missing index
-       for it. Shares are from the histogram, so they are as current as StatsUpdated. */
+       for it. Shares are from the histogram, so they are as current as StatsUpdated.
+       The section is added here, at @SharesAt, at the end: a value gets the token of the same literal in
+       query text, and the Query Store sections, which come later, have literals too. */
+    DECLARE @SharesAt int = DATALENGTH(@Data) / 2 + 1, @Shares nvarchar(max);
+    CREATE TABLE #Shares (object_id int, column_id int, TableName nvarchar(520) COLLATE DATABASE_DEFAULT, ColumnType nvarchar(200) COLLATE DATABASE_DEFAULT, HistogramRows bigint,
+                          StatsUpdated varchar(19) COLLATE DATABASE_DEFAULT, step_number int, equal_rows float, pct decimal(5, 2),
+                          kind char(1) COLLATE DATABASE_DEFAULT,   -- S or B as in #MaskMap; N = a number, not masked; NULL = the value NULL
+                          value nvarchar(max) COLLATE DATABASE_DEFAULT, shown nvarchar(60) COLLATE DATABASE_DEFAULT, value_hash binary(32));
     BEGIN TRY
         WITH lead_stats AS (
             SELECT cs.object_id, cs.StatsTable, sc.column_id, MIN(cs.stats_id) AS stats_id
@@ -1001,7 +1060,7 @@ BEGIN
             GROUP BY cs.object_id, cs.StatsTable, sc.column_id
         ),
         hist AS (
-            SELECT ls.object_id, ls.StatsTable, ls.column_id, ls.stats_id, h.range_high_key, h.equal_rows,
+            SELECT ls.object_id, ls.StatsTable, ls.column_id, ls.stats_id, h.step_number, h.range_high_key, h.equal_rows,
                    SUM(h.equal_rows + h.range_rows) OVER (PARTITION BY ls.object_id, ls.column_id) AS total_rows,
                    SUM(h.range_rows) OVER (PARTITION BY ls.object_id, ls.column_id) AS between_rows,
                    COUNT(*) OVER (PARTITION BY ls.object_id, ls.column_id) AS steps
@@ -1015,24 +1074,28 @@ BEGIN
             GROUP BY object_id, StatsTable, column_id, stats_id, total_rows
             HAVING MAX(equal_rows) >= 0.8 * total_rows OR MIN(equal_rows) <= 0.05 * total_rows
         )
-        SELECT @j = (
-            SELECT TOP (20)
-                sk.StatsTable AS TableName,
-                COL_NAME(sk.object_id, sk.column_id) AS ColumnName,
-                AIIndexTuner.fn_ColumnType(sk.object_id, sk.column_id) AS ColumnType,
-                CAST(sk.total_rows AS bigint) AS HistogramRows,
-                CONVERT(varchar(19), STATS_DATE(sk.object_id, sk.stats_id), 120) AS StatsUpdated,
-                (SELECT STRING_AGG(CAST(CONCAT(ISNULL(LEFT(CONVERT(nvarchar(4000), h.range_high_key), 60), N'NULL'), N': ',
-                                               CAST(100.0 * h.equal_rows / h.total_rows AS decimal(5, 2)), N'%') AS nvarchar(max)), N', ')
-                            WITHIN GROUP (ORDER BY h.equal_rows DESC)
-                 FROM hist AS h WHERE h.object_id = sk.object_id AND h.column_id = sk.column_id) AS ValueShares
-            FROM skewed AS sk
-            ORDER BY sk.total_rows DESC
-            FOR JSON PATH);
-        SET @Data += CONCAT(@nl, N'=== SKEWED LOW-CARDINALITY COLUMNS ===', @nl, ISNULL(@j, N'(none)'), @nl);
+        INSERT #Shares (object_id, column_id, TableName, ColumnType, HistogramRows, StatsUpdated, step_number, equal_rows, pct, kind, value, shown)
+        SELECT sk.object_id, sk.column_id, sk.StatsTable, AIIndexTuner.fn_ColumnType(sk.object_id, sk.column_id), CAST(sk.total_rows AS bigint),
+               CONVERT(varchar(19), STATS_DATE(sk.object_id, sk.stats_id), 120), h.step_number, h.equal_rows, CAST(100.0 * h.equal_rows / h.total_rows AS decimal(5, 2)),
+               t.kind,
+               -- As the literal is in query text: quotes doubled, 0x for binary, a char column without its padding,
+               -- and a datetime in a format that reads the same under any language.
+               CASE WHEN t.kind = 'B' THEN CONVERT(nvarchar(max), CAST(h.range_high_key AS varbinary(8000)), 1)
+                    WHEN b.base_type IN (N'datetime', N'smalldatetime') THEN CONVERT(nvarchar(30), CAST(h.range_high_key AS datetime), 126)
+                    ELSE REPLACE(CASE WHEN b.base_type IN (N'char', N'nchar') THEN RTRIM(v.value) ELSE v.value END, N'''', N'''''') END,
+               LEFT(v.value, 60)
+        FROM (SELECT TOP (20) * FROM skewed ORDER BY total_rows DESC) AS sk
+        INNER JOIN hist AS h ON h.object_id = sk.object_id AND h.column_id = sk.column_id
+        CROSS APPLY (SELECT CAST(SQL_VARIANT_PROPERTY(h.range_high_key, 'BaseType') AS nvarchar(128)) COLLATE Latin1_General_100_BIN2 AS base_type) AS b
+        CROSS APPLY (SELECT CONVERT(nvarchar(4000), h.range_high_key) AS value) AS v
+        CROSS APPLY (SELECT CASE WHEN h.range_high_key IS NULL THEN NULL
+                                 WHEN b.base_type IN (N'binary', N'varbinary', N'timestamp') THEN 'B'
+                                 WHEN b.base_type IN (N'bit', N'tinyint', N'smallint', N'int', N'bigint', N'decimal', N'numeric', N'float', N'real', N'money', N'smallmoney') THEN 'N'
+                                 ELSE 'S' END AS kind) AS t;
+        UPDATE #Shares SET value_hash = HASHBYTES('SHA2_256', value) WHERE kind IN ('S', 'B');
     END TRY
     BEGIN CATCH
-        SET @Data += CONCAT(@nl, N'=== SKEWED LOW-CARDINALITY COLUMNS ===', @nl, N'Warning: section skipped: ', ERROR_MESSAGE(), @nl);
+        SET @Shares = CONCAT(N'Warning: section skipped: ', ERROR_MESSAGE());
     END CATCH;
 
     EXEC AIIndexTuner.usp_LogStep @Logging, @RunId, N'LARGE TABLES', @Data, @LogId = @LogId OUTPUT, @CharsAtStart = @LogChars OUTPUT;
@@ -1439,13 +1502,16 @@ BEGIN
                 ROUND(MAX(ps.stdev_duration_across_plans) / 1000.0, 2) AS ParamSensitivityStdevDurationMs,
                 ROUND(MAX(ps.avg_rowcount_across_plans), 0) AS ParamSensitivityAvgRows,
                 ROUND(MAX(ps.stdev_rowcount_across_plans), 0) AS ParamSensitivityStdevRows,
-                CASE WHEN @IncludeQueryText = 1 THEN AIIndexTuner.fn_CleanText(q.query_sql_text, 600) ELSE N'(query text omitted by configuration)' END AS QueryText
+                CASE WHEN @MaskText = 1 THEN LEFT(q.query_sql_text, 4001)
+                     WHEN @IncludeQueryText = 1 THEN AIIndexTuner.fn_CleanText(q.query_sql_text, 600) ELSE N'(query text omitted by configuration)' END AS QueryText,
+                CASE WHEN @MaskText = 1 THEN AIIndexTuner.fn_QueryQuotedIdentifier(q.query_id) END AS QuotedIdentifier
             FROM qs AS q
             LEFT JOIN param_sens AS ps ON q.query_id = ps.query_id
             GROUP BY q.query_id, q.query_hash, q.query_sql_text
             ORDER BY SUM(q.avg_duration * q.count_executions) DESC
             FOR JSON PATH)
         OPTION (RECOMPILE);
+        IF @MaskText = 1 EXEC AIIndexTuner.usp_MaskRows @Json = @j OUTPUT, @Property = N'QueryText', @MaxChars = 600, @Clean = 1, @MaskLevel = @MaskLevel, @Hosts = @Hosts;
         SET @Data += ISNULL(@j, N'No Query Store workload rows available for this database.') + @nl;
     END TRY
     BEGIN CATCH
@@ -1563,7 +1629,9 @@ BEGIN
                 qsp.last_force_failure_reason_desc AS LastFailureReason,
                 ISNULL(rr.executions_last_7d, 0) AS ExecutionsLast7d,
                 CAST(ISNULL(rr.avg_duration_us_last_7d, 0) / 1000.0 AS decimal(18, 2)) AS AvgDurationMsLast7d,
-                CASE WHEN @IncludeQueryText = 1 THEN AIIndexTuner.fn_CleanText(qt.query_sql_text, 600) ELSE N'(query text omitted by configuration)' END AS QueryText
+                CASE WHEN @MaskText = 1 THEN LEFT(qt.query_sql_text, 4001)
+                     WHEN @IncludeQueryText = 1 THEN AIIndexTuner.fn_CleanText(qt.query_sql_text, 600) ELSE N'(query text omitted by configuration)' END AS QueryText,
+                CASE WHEN @MaskText = 1 THEN AIIndexTuner.fn_QueryQuotedIdentifier(qsq.query_id) END AS QuotedIdentifier
             FROM sys.query_store_plan AS qsp
             INNER JOIN sys.query_store_query AS qsq ON qsp.query_id = qsq.query_id
             INNER JOIN sys.query_store_query_text AS qt ON qsq.query_text_id = qt.query_text_id
@@ -1574,6 +1642,7 @@ BEGIN
             ORDER BY qsp.force_failure_count DESC, ISNULL(rr.executions_last_7d, 0) DESC, ISNULL(rr.avg_duration_us_last_7d, 0) DESC
             FOR JSON PATH)
         OPTION (RECOMPILE);
+        IF @MaskText = 1 EXEC AIIndexTuner.usp_MaskRows @Json = @j OUTPUT, @Property = N'QueryText', @MaxChars = 600, @Clean = 1, @MaskLevel = @MaskLevel, @Hosts = @Hosts;
         SET @Data += ISNULL(@j, N'No forced plan failures detected.') + @nl;
     END TRY
     BEGIN CATCH
@@ -1644,20 +1713,25 @@ BEGIN
                 + ISNULL((SELECT STRING_AGG(CAST(CONCAT(N'  ', ISNULL(source_desc, CONCAT(N'source ', source)), N': ', n, CASE WHEN n = 1 THEN N' hint, ' ELSE N' hints, ' END, f, N' failures to apply') AS nvarchar(max)) COLLATE DATABASE_DEFAULT, NCHAR(10)) WITHIN GROUP (ORDER BY source)
                           FROM (SELECT source, source_desc, COUNT(*) AS n, SUM(CAST(query_hint_failure_count AS bigint)) AS f FROM sys.query_store_query_hints GROUP BY source, source_desc) AS x), N'  none') + @nl;
 
+            SET @j = (
+                SELECT TOP (20) p.query_id, pf.plan_id, pf.state_desc, pf.last_updated_time, CASE WHEN @MaskText = 1 THEN LEFT(qt.query_sql_text, 4001) WHEN @IncludeQueryText = 1 THEN AIIndexTuner.fn_CleanText(qt.query_sql_text, 200) END AS QueryText,
+                       CASE WHEN @MaskText = 1 THEN AIIndexTuner.fn_QueryQuotedIdentifier(p.query_id) END AS QuotedIdentifier,
+                       -- feedback_data is {"Feedback hints":"..."}; anything else is shown as it is.
+                       ISNULL(NULLIF(COALESCE(CASE WHEN ISJSON(pf.feedback_data) = 1 THEN JSON_VALUE(pf.feedback_data, '$."Feedback hints"') END, pf.feedback_data), N''), N'none') AS hints
+                FROM sys.query_store_plan_feedback AS pf
+                INNER JOIN sys.query_store_plan AS p ON p.plan_id = pf.plan_id
+                INNER JOIN sys.query_store_query AS q ON q.query_id = p.query_id
+                INNER JOIN sys.query_store_query_text AS qt ON qt.query_text_id = q.query_text_id
+                WHERE pf.feature_id = 1
+                ORDER BY pf.last_updated_time DESC
+                FOR JSON PATH);
+            IF @MaskText = 1 EXEC AIIndexTuner.usp_MaskRows @Json = @j OUTPUT, @Property = N'QueryText', @MaxChars = 200, @Clean = 1, @MaskLevel = @MaskLevel, @Hosts = @Hosts;
             DECLARE @Recent nvarchar(max) = (
                 SELECT STRING_AGG(CAST(CONCAT(N'  query_id ', query_id, N', plan_id ', plan_id, N': ', state_desc, N'; hints: ', hints,
                                          N'; last updated ', CONVERT(varchar(16), last_updated_time AT TIME ZONE 'UTC', 120), N' UTC',
-                                         CASE WHEN @IncludeQueryText = 1 THEN N'; query: "' + STRING_ESCAPE(AIIndexTuner.fn_CleanText(query_sql_text, 200), 'json') + N'"' ELSE N'' END) AS nvarchar(max)) COLLATE DATABASE_DEFAULT, NCHAR(10))
+                                         N'; query: "' + STRING_ESCAPE(QueryText, 'json') + N'"') AS nvarchar(max)) COLLATE DATABASE_DEFAULT, NCHAR(10))
                        WITHIN GROUP (ORDER BY last_updated_time DESC)
-                FROM (SELECT TOP (20) p.query_id, pf.plan_id, pf.state_desc, pf.last_updated_time, qt.query_sql_text,
-                             -- feedback_data is {"Feedback hints":"..."}; anything else is shown as it is.
-                             ISNULL(NULLIF(COALESCE(CASE WHEN ISJSON(pf.feedback_data) = 1 THEN JSON_VALUE(pf.feedback_data, '$."Feedback hints"') END, pf.feedback_data), N''), N'none') AS hints
-                      FROM sys.query_store_plan_feedback AS pf
-                      INNER JOIN sys.query_store_plan AS p ON p.plan_id = pf.plan_id
-                      INNER JOIN sys.query_store_query AS q ON q.query_id = p.query_id
-                      INNER JOIN sys.query_store_query_text AS qt ON qt.query_text_id = q.query_text_id
-                      WHERE pf.feature_id = 1
-                      ORDER BY pf.last_updated_time DESC) AS r);
+                FROM OPENJSON(@j) WITH (query_id bigint, plan_id bigint, state_desc nvarchar(60), last_updated_time datetimeoffset, hints nvarchar(max), QueryText nvarchar(max)) AS r);
             SET @Data += N'Most recent CE feedback rows (top 20):' + @nl + ISNULL(@Recent, N'  none') + @nl;
             IF @Recent IS NOT NULL
                 SET @Data += N'  States: PENDING_VALIDATION and IN_VALIDATION, a different model assumption is waiting to be or being tested; VERIFICATION_PASSED, the tested assumption did better; FEEDBACK_VALID, the assumption is in use as a Query Store hint from CE feedback; VERIFICATION_REGRESSED, it was tried and not kept because the query ran worse; ROLLEDBACK_BY_APRC, automatic plan correction reverted it; NO_RECOMMENDATION, CE feedback found no alternative assumption to try.' + @nl;
@@ -1711,19 +1785,24 @@ BEGIN
 
             -- Microsoft documents feedback_data only for CE and memory grant feedback, so the DOP feedback
             -- value is shown as recorded.
+            SET @j = (
+                SELECT TOP (20) p.query_id, pf.plan_id, pf.state_desc, pf.feedback_data, pf.last_updated_time, CASE WHEN @MaskText = 1 THEN LEFT(qt.query_sql_text, 4001) WHEN @IncludeQueryText = 1 THEN AIIndexTuner.fn_CleanText(qt.query_sql_text, 200) END AS QueryText,
+                       CASE WHEN @MaskText = 1 THEN AIIndexTuner.fn_QueryQuotedIdentifier(p.query_id) END AS QuotedIdentifier
+                FROM sys.query_store_plan_feedback AS pf
+                INNER JOIN sys.query_store_plan AS p ON p.plan_id = pf.plan_id
+                INNER JOIN sys.query_store_query AS q ON q.query_id = p.query_id
+                INNER JOIN sys.query_store_query_text AS qt ON qt.query_text_id = q.query_text_id
+                WHERE pf.feature_id = 3
+                ORDER BY pf.last_updated_time DESC
+                FOR JSON PATH);
+            IF @MaskText = 1 EXEC AIIndexTuner.usp_MaskRows @Json = @j OUTPUT, @Property = N'QueryText', @MaxChars = 200, @Clean = 1, @MaskLevel = @MaskLevel, @Hosts = @Hosts;
             DECLARE @DopRecent nvarchar(max) = (
                 SELECT STRING_AGG(CAST(CONCAT(N'  query_id ', query_id, N', plan_id ', plan_id, N': ', state_desc,
                                          N'; feedback_data: ', ISNULL(NULLIF(AIIndexTuner.fn_CleanText(feedback_data, 300), N''), N'none'),
                                          N'; last updated ', CONVERT(varchar(16), last_updated_time AT TIME ZONE 'UTC', 120), N' UTC',
-                                         CASE WHEN @IncludeQueryText = 1 THEN N'; query: "' + STRING_ESCAPE(AIIndexTuner.fn_CleanText(query_sql_text, 200), 'json') + N'"' ELSE N'' END) AS nvarchar(max)) COLLATE DATABASE_DEFAULT, NCHAR(10))
+                                         N'; query: "' + STRING_ESCAPE(QueryText, 'json') + N'"') AS nvarchar(max)) COLLATE DATABASE_DEFAULT, NCHAR(10))
                        WITHIN GROUP (ORDER BY last_updated_time DESC)
-                FROM (SELECT TOP (20) p.query_id, pf.plan_id, pf.state_desc, pf.feedback_data, pf.last_updated_time, qt.query_sql_text
-                      FROM sys.query_store_plan_feedback AS pf
-                      INNER JOIN sys.query_store_plan AS p ON p.plan_id = pf.plan_id
-                      INNER JOIN sys.query_store_query AS q ON q.query_id = p.query_id
-                      INNER JOIN sys.query_store_query_text AS qt ON qt.query_text_id = q.query_text_id
-                      WHERE pf.feature_id = 3
-                      ORDER BY pf.last_updated_time DESC) AS r);
+                FROM OPENJSON(@j) WITH (query_id bigint, plan_id bigint, state_desc nvarchar(60), last_updated_time datetimeoffset, feedback_data nvarchar(max), QueryText nvarchar(max)) AS r);
             SET @Data += N'Most recent DOP feedback rows (top 20):' + @nl + ISNULL(@DopRecent, N'  none') + @nl;
             IF @DopRecent IS NOT NULL
                 SET @Data += N'  DOP feedback keeps a row here only once a lower DOP is verified and stable; a regression, including a cancelled query, returns the query to its last known good DOP. The states are those of every feedback feature in sys.query_store_plan_feedback.' + @nl;
@@ -1766,6 +1845,65 @@ BEGIN
     BEGIN CATCH
         SET @Data += CONCAT(N'The optional parameter plan optimization settings could not be read: ', ERROR_MESSAGE(), @nl);
     END CATCH;
+
+    EXEC AIIndexTuner.usp_LogStep @Logging, @RunId, N'VALUE SHARES AND MASKED LITERALS', @Data, @LogId = @LogId OUTPUT, @CharsAtStart = @LogChars OUTPUT;
+    /* The SKEWED LOW-CARDINALITY COLUMNS rows, collected above. MaskLevel 2 masks every value that is not a
+       number; MaskLevel 1 only the ones that are also a masked literal, so that the model sees the query
+       that filters on the rare value without the literal being sent. */
+    IF @Shares IS NULL
+    BEGIN TRY
+        IF @MaskLevel = 2
+            INSERT #MaskMap (kind, value_hash, value)
+            SELECT n.kind, n.value_hash, n.value
+            FROM (SELECT kind, value_hash, value, HistogramRows, object_id, column_id, step_number,
+                         ROW_NUMBER() OVER (PARTITION BY kind, value_hash ORDER BY HistogramRows DESC, object_id, column_id, step_number) AS rn
+                  FROM #Shares WHERE kind IN ('S', 'B') AND DATALENGTH(value) > 0) AS n
+            WHERE n.rn = 1 AND NOT EXISTS (SELECT 1 FROM #MaskMap AS m WHERE m.kind = n.kind AND m.value_hash = n.value_hash)
+            ORDER BY n.HistogramRows DESC, n.object_id, n.column_id, n.step_number;
+
+        SET @Shares = (
+            SELECT c.TableName, COL_NAME(c.object_id, c.column_id) AS ColumnName, c.ColumnType, c.HistogramRows, c.StatsUpdated,
+                   (SELECT STRING_AGG(CAST(CONCAT(COALESCE(m.token, s.shown, N'NULL'), N': ', s.pct, N'%') AS nvarchar(max)), N', ') WITHIN GROUP (ORDER BY s.equal_rows DESC)
+                    FROM #Shares AS s
+                    LEFT JOIN #MaskMap AS m ON m.kind = s.kind AND m.value_hash = s.value_hash
+                    WHERE s.object_id = c.object_id AND s.column_id = c.column_id) AS ValueShares
+            FROM (SELECT DISTINCT object_id, column_id, TableName, ColumnType, HistogramRows, StatsUpdated FROM #Shares) AS c
+            ORDER BY c.HistogramRows DESC
+            FOR JSON PATH);
+    END TRY
+    BEGIN CATCH
+        SET @Shares = CONCAT(N'Warning: section skipped: ', ERROR_MESSAGE());
+    END CATCH;
+    SET @Data = STUFF(@Data COLLATE Latin1_General_100_BIN2, @SharesAt, 0, CONCAT(@nl, N'=== SKEWED LOW-CARDINALITY COLUMNS ===', @nl, ISNULL(@Shares, N'(none)'), @nl));
+
+    /* ===== MASKED LITERALS ===== the tokens in the payload, by their values' type and length (issue #76).
+       Last, and not in a TRY...CATCH: without it and @MaskMap the tokens mean nothing, so a failure fails the run. */
+    IF @MaskLevel > 0
+    BEGIN
+        -- A token can be missing from the payload: its text was shortened before it.
+        DELETE #MaskMap WHERE CHARINDEX(token COLLATE Latin1_General_100_BIN2, @Data COLLATE Latin1_General_100_BIN2) = 0;
+        SET @MaskMap = (
+            SELECT x.token, x.value
+            FROM (SELECT CAST(token AS nvarchar(30)) AS token, value FROM #MaskMap
+                  UNION ALL
+                  -- A server goes by one name in the answer, its longest; this one by @@SERVERNAME.
+                  SELECT N'<host1>', @@SERVERNAME WHERE @MaskLevel = 2
+                  UNION ALL
+                  SELECT h.token, h.name
+                  FROM (SELECT token, name, ROW_NUMBER() OVER (PARTITION BY token ORDER BY LEN(name) DESC, name) AS rn
+                        FROM OPENJSON(@Hosts) WITH (token nvarchar(30), name nvarchar(4000)) WHERE token <> N'<host1>') AS h
+                  WHERE h.rn = 1) AS x
+            FOR JSON PATH);
+        SET @Data += CONCAT(@nl, N'=== MASKED LITERALS ===', @nl,
+            N'Values were replaced by tokens before this input was sent. #S tokens are the contents of strings (the quotes, the N prefix and a % at either end are the original ones) and #B tokens are binary values. The same value has the same token everywhere in this input. Numbers are not masked.',
+            CASE WHEN @MaskLevel = 2 THEN N' Comments are removed, and <host1>, <host2> and so on are server names.' ELSE N'' END, @nl,
+            -- One line for each type and length: long IN lists give thousands of tokens.
+            ISNULL((SELECT STRING_AGG(CONCAT(g.description, N': ', g.tokens), NCHAR(10)) WITHIN GROUP (ORDER BY g.first_no)
+                    FROM (SELECT d.description, MIN(d.token_no) AS first_no, STRING_AGG(CAST(d.token AS nvarchar(max)), N' ') WITHIN GROUP (ORDER BY d.token_no) AS tokens
+                          FROM (SELECT token_no, token, AIIndexTuner.fn_DescribeLiteral(kind, value) COLLATE Latin1_General_100_BIN2 AS description FROM #MaskMap) AS d
+                          GROUP BY d.description) AS g),
+                   N'(no values were masked)'), @nl);
+    END;
 
     EXEC AIIndexTuner.usp_LogStep @Logging, @RunId, NULL, @Data, @LogId = @LogId OUTPUT, @CharsAtStart = @LogChars OUTPUT;
 END;
