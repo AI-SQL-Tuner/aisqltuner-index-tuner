@@ -130,7 +130,10 @@ To release:
 1. Set `VERSION` to the release version (drop `-dev`), run `.\build.ps1`, and rename *Unreleased*
    in `RELEASE_NOTES.md` to the version and date.
 2. Merge that, then tag the merge commit `v<version>` and push the tag.
-3. Set `VERSION` to the next version with `-dev`.
+3. Publish a GitHub release from the tag, marked as the latest, with `aisqltuner-index-tuner.sql` and
+   `setup/Configure-Endpoint.sql` from that tag attached. Keep the file names: the README's *Quick
+   start* downloads them from the latest release.
+4. Set `VERSION` to the next version with `-dev`.
 
 ## Sensitive data
 
