@@ -177,8 +177,8 @@
     </g>
     <text x="104" y="752" font-size="17" font-weight="700" fill="#0B2545">Data disclosure</text>
     <text x="104" y="777" font-size="14" fill="#475569">Diagnostics go to your own Azure OpenAI endpoint</text>
-    <text x="104" y="797" font-size="14" fill="#475569">and nowhere else. Set IncludeQueryText = 0 to omit</text>
-    <text x="104" y="817" font-size="14" fill="#475569">query text.</text>
+    <text x="104" y="797" font-size="14" fill="#475569">and nowhere else. Text literals are masked (MaskLevel);</text>
+    <text x="104" y="817" font-size="14" fill="#475569">IncludeQueryText = 0 omits query text.</text>
 
     <rect x="555" y="722" width="490" height="110" rx="14" fill="#FFFFFF" stroke="#CBDAF2" filter="url(#sh)"/>
     <g transform="translate(575 746)" fill="none" stroke="#2563EB" stroke-width="2.2" stroke-linejoin="round" stroke-linecap="round">

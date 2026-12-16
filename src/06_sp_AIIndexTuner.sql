@@ -352,10 +352,10 @@ BEGIN
     IF @TableName IS NOT NULL AND OBJECT_ID(QUOTENAME(@SchemaName) + N'.' + QUOTENAME(@TableName), N'U') IS NULL
         THROW 50205, N'The table in @SchemaName.@TableName does not exist in this database.', 1;
 
-    DECLARE @IncludeQueryText bit = 1, @KeepDetail bit = 1, @Endpoint nvarchar(400), @Deployment nvarchar(128), @Effort varchar(10),
+    DECLARE @IncludeQueryText bit = 1, @MaskLevel tinyint = 1, @MaskMap nvarchar(max), @KeepDetail bit = 1, @Endpoint nvarchar(400), @Deployment nvarchar(128), @Effort varchar(10),
             @MaxPayloadChars int, @CredentialName sysname, @ConfigLogging bit, @RetainRunDays int, @RetainRunDetailDays int,
             @CaptureSnapshots bit = 0;
-    SELECT @IncludeQueryText = IncludeQueryText, @KeepDetail = KeepRunDetail,
+    SELECT @IncludeQueryText = IncludeQueryText, @MaskLevel = MaskLevel, @KeepDetail = KeepRunDetail,
            @Endpoint = Endpoint, @Deployment = Deployment, @Effort = ReasoningEffort, @MaxPayloadChars = MaxPayloadChars,
            @CredentialName = CredentialName, @ConfigLogging = EnableLogging,
            @RetainRunDays = RetainRunDays, @RetainRunDetailDays = RetainRunDetailDays, @CaptureSnapshots = CaptureSnapshots
@@ -381,7 +381,7 @@ BEGIN
     IF @CollectOnly = 1
     BEGIN
         EXEC AIIndexTuner.usp_CollectData @SchemaName = @SchemaName, @TableName = @TableName,
-                                          @IncludeQueryText = @IncludeQueryText, @Data = @Data OUTPUT, @Logging = @Logging;
+                                          @IncludeQueryText = @IncludeQueryText, @MaskLevel = @MaskLevel, @Data = @Data OUTPUT, @Logging = @Logging;
         SELECT LEN(@Data) AS CollectedChars, @Data AS CollectedData, @SystemPrompt AS SystemPrompt;
         RETURN;
     END;
@@ -507,7 +507,7 @@ BEGIN
             SET @Data = @CollectedData;
         ELSE
             EXEC AIIndexTuner.usp_CollectData @SchemaName = @SchemaName, @TableName = @TableName,
-                                              @IncludeQueryText = @IncludeQueryText, @Data = @Data OUTPUT,
+                                              @IncludeQueryText = @IncludeQueryText, @MaskLevel = @MaskLevel, @MaskMap = @MaskMap OUTPUT, @Data = @Data OUTPUT,
                                               @RunId = @RunId, @Logging = @Logging;
 
         UPDATE AIIndexTuner.Run
@@ -561,6 +561,10 @@ BEGIN
             THROW 50207, @ParseError, 1;
         END;
 
+        -- Put the masked values back (issue #76), so that scripts and filters hold the real ones.
+        -- RawResponse, stored above, keeps the tokens, as CollectedData does.
+        IF @MaskMap IS NOT NULL SET @Text = AIIndexTuner.fn_RestoreMasked(@Text, @MaskMap);
+
         INSERT AIIndexTuner.Recommendation
             (RunId, Priority, PriorityLevel, Category, Title, SchemaName, TableName, IndexName, IndexType, KeyColumns, IncludeColumns, FilterPredicate,
              IsUnique, [FillFactor], DataCompression, EstimatedSizeMB, Confidence, Rationale, BenefitingQueries, Script, ReplacesIndex)
@@ -590,6 +594,15 @@ BEGIN
         UPDATE AIIndexTuner.Recommendation
         SET ScriptWarning = AIIndexTuner.fn_ScriptTargetWarning(Script, SchemaName, TableName)
         WHERE RunId = @RunId AND NULLIF(LTRIM(Script), N'') IS NOT NULL AND TableName IS NOT NULL;
+
+        -- A token still there was invented by the model, or the payload came in through @CollectedData, whose
+        -- values this run does not have. The script or filter would run, and match nothing.
+        IF CHARINDEX(N'=== MASKED LITERALS ===', @Data) > 0
+            UPDATE AIIndexTuner.Recommendation
+            SET ScriptWarning = LEFT(CONCAT(ScriptWarning + N' ', N'Script or FilterPredicate has a masked value that could not be put back (a token such as #S1#). Replace it before running the script.'), 4000)
+            WHERE RunId = @RunId
+              AND (PATINDEX(N'%#[SB][0-9]%#%', Script COLLATE Latin1_General_100_BIN2) > 0 OR PATINDEX(N'%#[SB][0-9]%#%', FilterPredicate COLLATE Latin1_General_100_BIN2) > 0
+                   OR PATINDEX(N'%<host[0-9]%>%', Script COLLATE Latin1_General_100_BIN2) > 0);
 
         -- A CREATE run stays Running, with no CompletedAt, until its apply step ends below: until then it
         -- is not finished, and a run killed while it builds indexes is found as Abandoned.

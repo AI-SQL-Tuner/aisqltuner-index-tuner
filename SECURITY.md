@@ -42,7 +42,10 @@ within 14 days. This is a best-effort target for a free, open source project, no
 - Incorrect or poor index recommendations. The model's output varies between runs and its `Script`
   column is never executed. Report these as ordinary issues.
 - Data you choose to send to your own endpoint. The README's *Data disclosure* section lists what
-  is sent, and `IncludeQueryText = 0` leaves out plan cache query text.
+  is sent. `MaskLevel` masks string and binary literals by default, and at 2 also column values,
+  comments and server names; numbers and object names are never masked. `IncludeQueryText = 0`
+  leaves out query text and predicates. A value that `MaskLevel` should mask but that is sent
+  anyway is in scope.
 - Vulnerabilities in SQL Server, Azure SQL, Azure OpenAI or other Microsoft products. Report those
   to Microsoft.
 - Issues that need `sysadmin` or equivalent rights the caller already has.

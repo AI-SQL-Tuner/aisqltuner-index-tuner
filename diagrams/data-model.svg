@@ -47,7 +47,7 @@
     <text x="64" y="377">MaxPayloadChars</text>
     <text x="64" y="415">UseBackgroundMode · UseStructuredOutput</text>
     <text x="64" y="432">CaptureSnapshots · EnableLogging</text>
-    <text x="64" y="470">IncludeQueryText · KeepRunDetail</text>
+    <text x="64" y="470">IncludeQueryText · MaskLevel · KeepRunDetail</text>
   </g>
 
   <!-- ===== WorkloadSnapshot ===== -->

@@ -7,6 +7,29 @@ To upgrade, run the new [aisqltuner-index-tuner.sql](aisqltuner-index-tuner.sql)
 where the tool is installed. It adds new columns with `ALTER TABLE`, so earlier runs and
 recommendations are kept, and it replaces the procedures and functions.
 
+## Unreleased
+
+### Added
+
+- **Literals are masked before anything is sent** (issue #76). The new setting
+  `AIIndexTuner.Config.MaskLevel`, separate from `IncludeQueryText`, is 0 (nothing), 1 (literals) or
+  2 (literals and identities). See *Data disclosure* in the [README](README.md#data-disclosure).
+  - 1 masks string and binary literals in the query text and predicates of every section. 2 also
+    masks the skewed columns' values, comments, `IndexesToKeep` reasons and server names.
+  - Numbers are not masked: without them the model cannot judge ranges or filtered indexes.
+  - Each value becomes a token such as `#S1#`, the same one everywhere in the payload, and a new
+    `MASKED LITERALS` section gives its type and length. The real values are put back in the
+    recommendations, so scripts run as they are. `CollectedData` and `RawResponse` keep the tokens.
+  - `ScriptWarning` flags a script or filter with a token that could not be put back, as in a replay
+    of a masked payload with `@CollectedData`.
+
+### Changed
+
+- **Upgrading turns masking on**: an existing configuration gets `MaskLevel = 1`. To send values as
+  before, run `UPDATE AIIndexTuner.Config SET MaskLevel = 0 WHERE ConfigId = 1;`.
+- `bench/Run-Rubric.ps1` needs `MaskLevel = 0`: it replays payloads, and earlier batches were not
+  masked.
+
 ## 1.2.0 (2026-11-30)
 
 ### Added
