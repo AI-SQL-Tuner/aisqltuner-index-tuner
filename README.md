@@ -4,6 +4,45 @@ AI-assisted index tuning that runs entirely inside SQL Server. One stored proced
 index diagnostics for a database, sends them to **your own Azure OpenAI deployment**, stores the
 recommendations in a table, and can create the new indexes it is able to verify.
 
+## Quick start
+
+You need SQL Server 2025 (or a [supported Azure or Fabric database](#requirements)) and an Azure
+OpenAI deployment. Try it on a test database first.
+
+1. Download [aisqltuner-index-tuner.sql](https://github.com/AI-SQL-Tuner/aisqltuner-index-tuner/releases/latest/download/aisqltuner-index-tuner.sql)
+   from the [latest release](https://github.com/AI-SQL-Tuner/aisqltuner-index-tuner/releases/latest)
+   and run it in the database you want to tune.
+2. Optional: see exactly what would be sent to the model. This makes no AI call and needs no endpoint:
+
+   ```sql
+   EXEC dbo.sp_AIIndexTuner @CollectOnly = 1;
+   ```
+
+3. Download [Configure-Endpoint.sql](https://github.com/AI-SQL-Tuner/aisqltuner-index-tuner/releases/latest/download/Configure-Endpoint.sql),
+   fill in step 0 (endpoint, deployment and key) and run it in the same database. On SQL Server 2025
+   and Azure SQL Managed Instance, also run its step 1.
+4. Get recommendations. This creates and drops no indexes:
+
+   ```sql
+   EXEC dbo.sp_AIIndexTuner;
+   ```
+
+The payload includes query text and some column values: see [Data disclosure](#data-disclosure).
+[Install](#install) has the details, and how to uninstall.
+
+### What you get
+
+One row per recommendation, most important first, with its priority, confidence, rationale, a script
+to review and a size estimate. These titles are from [benchmark](BENCHMARK.md) runs with `gpt-6.2-sol`:
+
+- *Use one surname-first index for the three CustomerContacts searches*
+- *Drop IX_Accounts_AccountNumber and keep the unique constraint*
+
+Applying all of its advice cut the data read by queries by 79–93% across the three benchmark
+workloads, with `gpt-5.6-luna`. Your results will depend on your workload.
+
+## Usage
+
 ```sql
 EXEC dbo.sp_AIIndexTuner;                                        -- recommend only (the default)
 EXEC dbo.sp_AIIndexTuner @SchemaName = N'Sales', @TableName = N'Orders';
@@ -66,8 +105,9 @@ can apply what it finds.
 
 ## Install
 
-1. Run [aisqltuner-index-tuner.sql](aisqltuner-index-tuner.sql) in the user database you want to
-   tune. It creates the `AIIndexTuner` schema with its tables and procedures, plus
+1. Run `aisqltuner-index-tuner.sql` from the [latest release](https://github.com/AI-SQL-Tuner/aisqltuner-index-tuner/releases/latest)
+   in the user database you want to tune. (The [copy on `main`](aisqltuner-index-tuner.sql) is the
+   next version, in development.) It creates the `AIIndexTuner` schema with its tables and procedures, plus
    `dbo.sp_AIIndexTuner`, `dbo.sp_AIIndexTuner_Apply`, `dbo.sp_AIIndexTuner_Purge` and `dbo.sp_AIIndexTuner_Impact`. Install it in each database you tune,
    because the endpoint credential is a database scoped credential.
 2. Fill in step 0 of [setup/Configure-Endpoint.sql](setup/Configure-Endpoint.sql) and run the
