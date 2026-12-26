@@ -95,6 +95,7 @@ can apply what it finds.
 | Index tuning | Yes | Yes |
 | Query tuning, deadlock analysis, blocking and locking, server health, code review | No | Yes |
 | Interface | T-SQL stored procedures; results in tables | Windows desktop app with HTML reports |
+| AI assistants (MCP) | No | Yes: an [MCP server](https://aisqltuner.com/sql-server-mcp-server/) in every edition, for Copilot in SSMS 22, Visual Studio and VS Code, Claude Desktop and Claude Code |
 | Runs on | The database server, as stored procedures | Windows 10 or 11 (Microsoft Store or direct download), Windows Server (direct download) |
 | SQL Server | SQL Server 2025 only | SQL Server, including 2022 and earlier |
 | Azure and Fabric | Azure SQL Database; Azure SQL Managed Instance with the SQL Server 2025 or Always-up-to-date update policy; Fabric SQL Database | Azure SQL Database; Azure SQL Managed Instance with any update policy; Fabric SQL Database |
