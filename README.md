@@ -27,7 +27,9 @@ OpenAI deployment. Try it on a test database first.
    EXEC dbo.sp_AIIndexTuner;
    ```
 
-The payload includes query text and some column values: see [Data disclosure](#data-disclosure).
+The payload includes query text and some column values. String and binary literals in the query text
+are masked by default. Numbers are not, and nor are column values that do not also appear as one of
+those literals: see [Data disclosure](#data-disclosure).
 [Install](#install) has the details, and how to uninstall.
 
 ### What you get
